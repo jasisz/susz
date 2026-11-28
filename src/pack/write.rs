@@ -865,6 +865,31 @@ struct Wk {
     m: u32,
 }
 
+// How many expressions ahead the walk back asks for its children's slots.
+const PD: usize = 32;
+
+// A hint that *p is about to be read and written; never faults.
+#[inline(always)]
+unsafe fn prefetch(p: *const u32) {
+    #[cfg(target_arch = "aarch64")]
+    std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) p, options(nostack, preserves_flags, readonly));
+    #[cfg(target_arch = "x86_64")]
+    std::arch::x86_64::_mm_prefetch(p as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = p;
+}
+
+// The children slots of expression i - PD (a leaf's a and b columns hold
+// something: the hint is only wasted).
+#[inline(always)]
+unsafe fn prefetch_children(ow: *const u32, av: *const u32, bv: *const u32, i: usize) {
+    if i >= PD {
+        let j = i - PD;
+        prefetch(ow.wrapping_add(*av.add(j) as usize));
+        prefetch(ow.wrapping_add(*bv.add(j) as usize));
+    }
+}
+
 // Back from expression e - 1 while the expressions are in MAIN (owned by no
 // declaration, or by several): their children are in MAIN too. Each one's
 // slot takes the MAIN expressions after it. Returns how many expressions are
@@ -875,6 +900,7 @@ unsafe fn walk_main(wk: &mut Wk, mut e: usize, lo: usize, xs: &[u8], loffs: &[u6
     let (mut ni, mut li, mut m) = (wk.ni, wk.li, wk.m);
     while e > lo {
         let i = e - 1;
+        prefetch_children(ow, av, bv, i);
         let x = *ow.add(i);
         if x & !FLAG < NONE {
             break;
@@ -943,6 +969,7 @@ unsafe fn walk_owned(
     };
     while e > lo {
         let i = e - 1;
+        prefetch_children(ow, av, bv, i);
         if *ow.add(i) & !FLAG != o {
             break;
         }
