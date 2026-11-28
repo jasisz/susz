@@ -52,20 +52,20 @@ unsafe fn pv(mut p: *mut u8, mut v: u64) -> *mut u8 {
 }
 
 // Every declared name once (spec 5.2), checked on canonical names.
-fn unique_names(pk: &Pk) -> R<()> {
-    let mut by: Vec<u32> = vec![u32::MAX; pk.cn.count()];
+fn unique_names(cn: &crate::canon::Canon, canon: &[u32], dmeta: &[u32], stream: &[u8]) -> R<()> {
+    let mut by: Vec<u32> = vec![u32::MAX; cn.count()];
     let mut q = 0usize;
     let mut di = 0u32;
-    while q < pk.dmeta.len() {
-        let cnt = pk.dmeta[q + 1] as usize;
-        for &n in &pk.dmeta[q + 2..q + 2 + cnt] {
-            let c = pk.canon[n as usize] as usize;
+    while q < dmeta.len() {
+        let cnt = dmeta[q + 1] as usize;
+        for &n in &dmeta[q + 2..q + 2 + cnt] {
+            let c = canon[n as usize] as usize;
             if c == crate::canon::ANON as usize {
                 // a structural error of MAIN (spec 5.2)
                 return Err(inv!("declaration {di} declares the anonymous name"));
             }
             if by[c] != u32::MAX {
-                let name = pk.cn.display(&pk.stream, c as u32);
+                let name = cn.display(stream, c as u32);
                 return Err(if by[c] == di {
                     inv!("declaration {di} declares {name} twice")
                 } else {
@@ -165,18 +165,39 @@ struct Ctx<'a> {
 unsafe impl Sync for Ctx<'_> {}
 
 pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R<Stats> {
+    let mut tm = super::Times::new();
     let mut pk = pk;
     let n = pk.exprs as usize;
     let nd = pk.decls as usize;
     if pk.names == u32::MAX || pk.levels == u32::MAX || pk.decls == u32::MAX {
         return Err(cant!("more than 2^32 - 1 names, levels or declarations"));
     }
-    unique_names(&pk)?;
+    // The names' part (canonical names, each declared once, INDEX's name
+    // table) needs nothing of the walk back: on several workers it runs
+    // beside it, its error still coming before any other.
+    let mut names_in = Some(NamesIn {
+        cn: std::mem::take(&mut pk.cn),
+        canon: std::mem::take(&mut pk.canon),
+        dmeta: std::mem::take(&mut pk.dmeta),
+        later: pk.canon_later,
+        names: pk.names,
+    });
+    let beside = threads > 1;
+    let mut table: Option<Vec<u8>> = None;
+    if !beside {
+        table = Some(names_part(
+            names_in.take().unwrap(),
+            &pk.stream,
+            with_index,
+        )?);
+        tm.lap("names");
+    }
     let mut name_f: Vec<u32> = vec![UNUSED; pk.names as usize];
     let mut level_f: Vec<u32> = vec![UNUSED; pk.levels as usize];
     let mut cols = std::mem::take(&mut pk.cols);
+    let mut chk: R<()> = Ok(());
     if cols.k.len() != n || cols.a.len() != n || cols.b.len() != n || pk.owner.len() != n {
-        return Err(cant!("internal: expression counts disagree"));
+        chk = Err(cant!("internal: expression counts disagree"));
     }
     // the segments: where the reading saw each SEG-th expression start
     let threads = threads.max(1);
@@ -197,8 +218,16 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
             ..Seg::default()
         });
     }
-    if segs.windows(2).any(|w| w[1].e0 <= w[0].e0) || segs.last().unwrap().e0 as usize > n {
-        return Err(cant!("internal: segments disagree"));
+    if chk.is_ok()
+        && (segs.windows(2).any(|w| w[1].e0 <= w[0].e0) || segs.last().unwrap().e0 as usize > n)
+    {
+        chk = Err(cant!("internal: segments disagree"));
+    }
+    if chk.is_err() {
+        if let Some(ni) = names_in.take() {
+            names_part(ni, s, with_index)?;
+        }
+        chk?;
     }
     for j in 0..segs.len() {
         segs[j].e1 = if j + 1 < segs.len() {
@@ -207,20 +236,6 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
             n as u32
         };
     }
-    for j in 0..segs.len() {
-        segs[j].e1 = if j + 1 < segs.len() {
-            segs[j + 1].e0
-        } else {
-            n as u32
-        };
-    }
-    // INDEX's name table is all that needs the canonical names: made now,
-    // they are given back before the walk back
-    let mut table: Vec<u8> = Vec::new();
-    if with_index {
-        table = name_table(&pk.cn, &pk.canon, &pk.dmeta, &pk.stream);
-    }
-    give_back_names(&mut pk.cn, &mut pk.canon, &mut pk.dmeta);
     // block sizes, by declaration
     let mut size: Vec<u32> = vec![0; nd];
     let mut runs: Vec<Run> = Vec::new();
@@ -234,60 +249,71 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     // block expressions' slots get the top bit when no count can reach it
     let top = if n <= 1 << 31 { BLOCK } else { 0 };
     let (owp, kvp) = (pk.owner.as_mut_ptr(), cols.k.as_mut_ptr());
-    let walked = (|| -> R<u32> {
-        unsafe {
-            let mut wk = Wk {
-                ow: owp,
-                kv: kvp,
-                av: cols.a.as_ptr(),
-                bv: cols.b.as_ptr(),
-                nmv: cols.names.as_ptr(),
-                fw: fw.as_mut_ptr(),
-                ni: cols.names.len(),
-                li: cols.loffs.len(),
-                m: 0,
-            };
-            let mut e = n;
-            for sg in segs.iter_mut().rev() {
-                let lo = sg.e0 as usize;
-                while e > lo {
-                    let v = *wk.ow.add(e - 1) & !FLAG;
-                    e = if v >= NONE {
-                        walk_main(&mut wk, e, lo, &cols.x, &cols.loffs)
-                    } else {
-                        let c = walk_owned(
-                            &mut wk,
-                            e,
-                            lo,
-                            v,
-                            size[v as usize],
-                            top,
-                            &cols.x,
-                            &cols.loffs,
-                            &mut name_f,
-                            &mut level_f,
-                        );
-                        size[v as usize] = c.1;
-                        runs.push(Run {
-                            start: c.0 as u32,
-                            end: e as u32,
-                            o: v,
-                        });
-                        c.0
-                    };
+    let (names_res, walked) = std::thread::scope(|sc| {
+        let h = names_in
+            .take()
+            .map(|ni| sc.spawn(move || names_part(ni, s, with_index)));
+        let walked = (|| -> R<u32> {
+            unsafe {
+                let mut wk = Wk {
+                    ow: owp,
+                    kv: kvp,
+                    av: cols.a.as_ptr(),
+                    bv: cols.b.as_ptr(),
+                    nmv: cols.names.as_ptr(),
+                    fw: fw.as_mut_ptr(),
+                    ni: cols.names.len(),
+                    li: cols.loffs.len(),
+                    m: 0,
+                };
+                let mut e = n;
+                for sg in segs.iter_mut().rev() {
+                    let lo = sg.e0 as usize;
+                    while e > lo {
+                        let v = *wk.ow.add(e - 1) & !FLAG;
+                        e = if v >= NONE {
+                            walk_main(&mut wk, e, lo, &cols.x, &cols.loffs)
+                        } else {
+                            let c = walk_owned(
+                                &mut wk,
+                                e,
+                                lo,
+                                v,
+                                size[v as usize],
+                                top,
+                                &cols.x,
+                                &cols.loffs,
+                                &mut name_f,
+                                &mut level_f,
+                            );
+                            size[v as usize] = c.1;
+                            runs.push(Run {
+                                start: c.0 as u32,
+                                end: e as u32,
+                                o: v,
+                            });
+                            c.0
+                        };
+                    }
+                    sg.sn = wk.ni;
+                    sg.sl = wk.li;
+                    // MAIN expressions after the start, for now
+                    sg.m0 = wk.m;
                 }
-                sg.sn = wk.ni;
-                sg.sl = wk.li;
-                // MAIN expressions after the start, for now
-                sg.m0 = wk.m;
+                if wk.ni != 0 || wk.li != 0 {
+                    return Err(cant!("internal: records disagree"));
+                }
+                Ok(wk.m)
             }
-            if wk.ni != 0 || wk.li != 0 {
-                return Err(cant!("internal: records disagree"));
-            }
-            Ok(wk.m)
-        }
-    })();
+        })();
+        (h.map(|h| h.join().unwrap()), walked)
+    });
+    if let Some(r) = names_res {
+        table = Some(r?);
+    }
+    let table = table.unwrap_or_default();
     let mm: u32 = walked?;
+    tm.lap("walk back");
     runs.reverse();
     let mut f0 = 0u64;
     for x in fw.iter_mut() {
@@ -309,6 +335,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
         *x = f;
         f += 1;
     }
+    tm.lap("renumber");
 
     let mut sink = Sink { w, total: 0 };
     let mut hd: Vec<u8> = format::MAGIC.to_vec();
@@ -475,6 +502,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     {
         return Err(cant!("internal: counts disagree"));
     }
+    tm.lap("MAIN+blocks");
     drop(fw);
     drop(runs);
     cols.give_back();
@@ -496,6 +524,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
         dir.push((format::SEC_PROOFS, format::MUST_UNDERSTAND, poff, plen));
     }
     super::give_back(proofs);
+    tm.lap("PROOFS out");
     let mut index_bytes = 0u64;
     if with_index {
         let ix = build_index(&ix_kind, &ix_off, &ix_blen, &table);
@@ -504,6 +533,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
         index_bytes = ix.len() as u64;
         dir.push((format::SEC_INDEX, 0, off, index_bytes));
     }
+    tm.lap("INDEX");
     let soff = sink.total;
     sink.put(&pk.meta)?;
     dir.push((format::SEC_SOURCE, 0, soff, pk.meta.len() as u64));
@@ -1109,6 +1139,39 @@ fn build_index(kinds: &[u8], offs: &[u64], blens: &[u64], table: &[u8]) -> Vec<u
     }
     ix.extend_from_slice(table);
     ix
+}
+
+// What the names' part takes.
+struct NamesIn {
+    cn: crate::canon::Canon,
+    canon: Vec<u32>,
+    dmeta: Vec<u32>,
+    later: bool,
+    names: u32,
+}
+
+// The canonical names made (when the reading left them), every declared
+// name checked to be declared once, and INDEX's name table (empty without
+// an index); the names given back after.
+fn names_part(ni: NamesIn, stream: &[u8], with_index: bool) -> R<Vec<u8>> {
+    let NamesIn {
+        mut cn,
+        mut canon,
+        mut dmeta,
+        later,
+        names,
+    } = ni;
+    if later {
+        (cn, canon) = super::par::make_canon(stream, names);
+    }
+    let r = unique_names(&cn, &canon, &dmeta, stream);
+    let table = match r {
+        Ok(()) if with_index => Ok(name_table(&cn, &canon, &dmeta, stream)),
+        Ok(()) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    };
+    give_back_names(&mut cn, &mut canon, &mut dmeta);
+    table
 }
 
 // The canonical names and the declarations' names, not needed any more.

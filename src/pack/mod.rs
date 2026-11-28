@@ -12,6 +12,26 @@ mod par;
 pub(crate) mod pk;
 mod write;
 
+// Phase timers, printed to stderr when SUSZ_TIMES is set.
+pub(crate) struct Times(Option<std::time::Instant>);
+impl Times {
+    pub(crate) fn new() -> Times {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = *ON.get_or_init(|| std::env::var_os("SUSZ_TIMES").is_some());
+        Times(on.then(std::time::Instant::now))
+    }
+    pub(crate) fn lap(&mut self, what: &str) {
+        if let Some(t) = self.0 {
+            let now = std::time::Instant::now();
+            eprintln!(
+                "susz-times {what:<14} {:8.1} ms",
+                (now - t).as_secs_f64() * 1e3
+            );
+            self.0 = Some(now);
+        }
+    }
+}
+
 pub use api::{
     Binder, Decl, Head, Hints, IndCtor, IndFlags, IndRec, IndRule, IndType, Packer, QuotKind,
     Safety,
@@ -229,8 +249,11 @@ pub fn pack_to_vec(input: &str, opts: &Options) -> R<(Vec<u8>, Stats)> {
 /// temporary name next to `output` and renamed when complete, so `output`
 /// never holds a partial file.
 pub fn pack_file(input: &str, output: &str, opts: &Options) -> R<Stats> {
+    let mut tm = Times::new();
     let (pk, parallel) = read(input, opts)?;
+    tm.lap("read total");
     let mut st = write_file(pk, output, opts)?;
+    tm.lap("write total");
     st.parallel = parallel;
     Ok(st)
 }
@@ -245,6 +268,7 @@ pub(crate) fn write_file(pk: pk::Pk, output: &str, opts: &Options) -> R<Stats> {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
         let st = write::write(pk, &mut w, opts.index, opts.threads)?;
         use std::io::Write;
+        let mut tm = Times::new();
         w.flush().map_err(|e| cant!("cannot write {tmp}: {e}"))?;
         // complete for every other process once renamed; no fsync (on macOS a
         // full flush to the device costs seconds on mathlib)
@@ -253,6 +277,7 @@ pub(crate) fn write_file(pk: pk::Pk, output: &str, opts: &Options) -> R<Stats> {
             .map_err(|e| cant!("cannot write {tmp}: {e}"))?;
         drop(f);
         std::fs::rename(&tmp, output).map_err(|e| cant!("cannot rename {tmp} to {output}: {e}"))?;
+        tm.lap("flush+close");
         Ok(st)
     })();
     if res.is_err() {
