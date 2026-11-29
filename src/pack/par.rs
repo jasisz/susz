@@ -96,6 +96,7 @@ fn after_newline(f: &std::fs::File, at: u64, size: u64) -> R<u64> {
 
 // Ok(None): the parallel parse does not apply; parse on one worker.
 pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
+    let mut tm = super::Times::new();
     let mut f = std::fs::File::open(path).map_err(|e| cant!("cannot read {path}: {e}"))?;
     let size = f
         .metadata()
@@ -163,6 +164,7 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
             .collect();
         hs.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    tm.lap("parse workers");
     // the dense ids, range by range
     let (mut nn, mut nl_, mut ne) = (1u64, 1u64, 0u64);
     let mut ws: Vec<Pk> = Vec::with_capacity(threads);
@@ -227,14 +229,12 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
         decls += w.decls;
     }
     drop(ws);
+    tm.lap("merge concat");
     pk.stream = stream;
     pk.decls = decls;
     // owners seeded and names made canonical, in file order
     // every slot below n was filled by the worker whose range it is in
     unsafe { owner.set_len(n) };
-    let mut canon: Vec<u32> = Vec::with_capacity(nn as usize);
-    pk.cn = crate::canon::Canon::with_capacity(nn as usize);
-    canon.push(0);
     let s = &pk.stream;
     let mut p = 0usize;
     let mut di = 0u32;
@@ -247,18 +247,14 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
         p += 1;
         match tag {
             1 => {
-                let pre = rv(s, &mut p) as usize;
+                rv(s, &mut p);
                 let l = rv(s, &mut p) as usize;
-                let c = pk.cn.str_id(s, canon[pre], p as u64, l as u32);
-                canon.push(c);
                 p += l;
                 name_id += 1;
             }
             2 => {
-                let pre = rv(s, &mut p) as usize;
-                let k = rv(s, &mut p);
-                let c = pk.cn.num_id(canon[pre], k);
-                canon.push(c);
+                rv(s, &mut p);
+                rv(s, &mut p);
                 name_id += 1;
             }
             3 | 6 => {
@@ -304,9 +300,66 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
             t => return Err(cant!("internal: bad stream tag {t}")),
         }
     }
+    tm.lap("merge seed");
     pk.owner = owner;
     pk.segs = segs;
-    pk.canon = canon;
+    // the canonical names are made by the writer, beside its walk back
+    pk.canon = Vec::new();
+    pk.canon_later = true;
     pk.dmeta = dmeta;
     Ok(Some(pk))
+}
+
+// The canonical names of the stream's name records, in id order (a stream
+// whose records the merge has checked).
+pub fn make_canon(s: &[u8], names: u32) -> (crate::canon::Canon, Vec<u32>) {
+    let mut canon: Vec<u32> = Vec::with_capacity(names as usize);
+    let mut cn = crate::canon::Canon::with_capacity(names as usize);
+    canon.push(0);
+    let mut p = 0usize;
+    while p < s.len() {
+        let tag = s[p];
+        p += 1;
+        match tag {
+            1 => {
+                let pre = rv(s, &mut p) as usize;
+                let l = rv(s, &mut p) as usize;
+                let c = cn.str_id(s, canon[pre], p as u64, l as u32);
+                canon.push(c);
+                p += l;
+            }
+            2 => {
+                let pre = rv(s, &mut p) as usize;
+                let k = rv(s, &mut p);
+                let c = cn.num_id(canon[pre], k);
+                canon.push(c);
+            }
+            3 | 6 | 20 => {
+                rv(s, &mut p);
+            }
+            4 | 5 => {
+                rv(s, &mut p);
+                rv(s, &mut p);
+            }
+            _ => {
+                // 18: a declaration
+                p += 1;
+                loop {
+                    let t = s[p];
+                    p += 1;
+                    match t {
+                        0 => {
+                            let l = rv(s, &mut p) as usize;
+                            p += l;
+                        }
+                        1 | 2 => {
+                            rv(s, &mut p);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    (cn, canon)
 }

@@ -255,6 +255,8 @@ pub struct Pk {
     pub xbuf: Vec<u8>,
     pub canon: Vec<u32>,
     pub cn: Canon,
+    // canon and cn are still to be made from the stream (read in parallel)
+    pub canon_later: bool,
     pub owner: Vec<u32>,
     pub meta: Vec<u8>,
     // the header's format.version is 3.2.x: every inductive type must carry
@@ -312,6 +314,7 @@ impl Pk {
                 v
             },
             cn: Canon::new(),
+            canon_later: false,
             owner: Vec::new(),
             meta: Vec::new(),
             needs_flags: false,
