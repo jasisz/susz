@@ -15,6 +15,8 @@ const USAGE: &str = "usage:
   susz digest FILE [--each] [--kernel]
   susz digest A B [--kernel]
   susz kompot show FILE.kompot [FILE.susz] [--top N] [--sha256]
+  susz kompot carry S.susz K.kompot S2.susz K2.kompot [--threads N] [--no-closure] [--static-only]
+  susz kompot parts FILE.susz [--threads N]
 
 pack uses all cores unless --threads N is given; the output is the same.
 pack exits 0 when OUT is written, 1 when IN is not a valid export,
@@ -59,7 +61,25 @@ that read the most (default 20), with their names when FILE.susz is
 given. With FILE.susz it checks that the counts are those of the Susz
 file; with --sha256 it also hashes the Susz file and checks the hash
 against the binding. It exits 0 shown, 1 FILE.kompot malformed or bound
-to another Susz file, 2 declined, unreadable or I/O.";
+to another Susz file, 2 declined, unreadable or I/O.
+
+kompot carry writes K2, the Kompot file of S2 carried from K, the Kompot
+file of S (docs/kompot.md section 7): outcome 5 for the declarations
+whose own content and everything they read are unchanged, 6 for the
+others; a carried trace gets its signature closure (section 6.1) as sig
+reads, a declaration carried by its static key its Merkle closure, which
+--no-closure leaves out (for measuring only); --static-only carries by the
+static key alone (for testing). It reads S and S2 in full, with every
+structural check, and prints how many declarations carried and why the
+others did not. S and S2 are pinned before they are read and checked
+again before K2 is written: if either changed meanwhile, nothing is
+written (exit 2). It
+exits 0 written, 1 K malformed or not bound to S, or S or S2 malformed,
+2 declined, unreadable or I/O.
+
+kompot parts hashes each constant's parts (sig, value, hints) and prints
+their count, a SHA-256 over them all and the time; the same for any
+--threads.";
 
 extern "C" {
     fn _exit(code: i32) -> !;
@@ -179,6 +199,31 @@ fn read_file(path: &str) -> susz::Mapped {
         eprintln!("susz: cannot read {path}: {e}");
         exit(2)
     })
+}
+
+// A pinned file's bytes (Kompot's `carry`): the file the pin holds open,
+// mapped with the `mmap` feature, read otherwise; never the path again.
+#[cfg(feature = "mmap")]
+fn map_pinned(p: &susz::kompot::Pin) -> susz::Mapped {
+    let path = p.path().to_string_lossy().into_owned();
+    sigbus::install(&path);
+    // SAFETY: as read_file; a change shows up in Pin::verify after the carry.
+    unsafe { p.map() }.unwrap_or_else(|e| {
+        eprintln!("susz: cannot read {path}: {e}");
+        exit(2)
+    })
+}
+
+#[cfg(not(feature = "mmap"))]
+fn map_pinned(p: &susz::kompot::Pin) -> Vec<u8> {
+    use std::io::Read;
+    let mut v = Vec::new();
+    let mut f = p.file();
+    f.read_to_end(&mut v).unwrap_or_else(|e| {
+        eprintln!("susz: cannot read {}: {e}", p.path().display());
+        exit(2)
+    });
+    v
 }
 
 #[cfg(not(feature = "mmap"))]
@@ -791,8 +836,180 @@ fn digest_compare(
 fn cmd_kompot(args: &[String]) {
     match args.first().map(String::as_str) {
         Some("show") => kompot_show(args),
+        Some("carry") => kompot_carry(&args[1..]),
+        Some("parts") => kompot_parts(&args[1..]),
         _ => usage(),
     }
+}
+
+/// `--threads N` out of `args`, the rest returned.
+fn threads_arg(args: &[String]) -> (usize, Vec<String>) {
+    let mut threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--threads" => {
+                i += 1;
+                threads = args
+                    .get(i)
+                    .and_then(|x| x.parse().ok())
+                    .filter(|&n| n >= 1)
+                    .unwrap_or_else(|| usage());
+            }
+            a if a.starts_with('-') => usage(),
+            a => rest.push(a.to_string()),
+        }
+        i += 1;
+    }
+    (threads, rest)
+}
+
+fn kompot_parts(args: &[String]) {
+    let (threads, files) = threads_arg(args);
+    let [path] = &files[..] else { usage() };
+    let bytes = read_file(path);
+    let t = std::time::Instant::now();
+    let p = susz::parts::parts(&bytes, threads).unwrap_or_else(|e| {
+        eprintln!("susz: {path}: {e}");
+        exit(1)
+    });
+    let secs = t.elapsed().as_secs_f64();
+    let mut all = Vec::with_capacity(p.consts.len() * 64);
+    for c in &p.consts {
+        for x in [c.name, c.sig, c.value, c.hints] {
+            all.extend_from_slice(&x);
+        }
+    }
+    println!(
+        "{} constants, {} declarations, parts sha256 {} in {secs:.2} s on {threads} threads",
+        p.consts.len(),
+        p.decls(),
+        susz::digest::hex(&susz::kompot::sha256(&all))
+    );
+}
+
+fn kompot_carry(args: &[String]) {
+    use susz::carry::{self, Reason};
+    use susz::kompot::{Kompot, Pin};
+    // --no-closure: K' without the materialized closure (measuring only;
+    // a kernel's trap needs it); --static-only: the static key alone, the
+    // traces not used (testing the key and its trap)
+    let materialize = !args.iter().any(|a| a == "--no-closure");
+    let traces = !args.iter().any(|a| a == "--static-only");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--no-closure" && *a != "--static-only")
+        .cloned()
+        .collect();
+    let (threads, files) = threads_arg(&args);
+    let [s, k, s2, k2] = &files[..] else { usage() };
+    let kbytes = std::fs::read(k).unwrap_or_else(|e| {
+        eprintln!("susz: cannot read {k}: {e}");
+        exit(2)
+    });
+    let kk = Kompot::read(&kbytes).unwrap_or_else(|e| {
+        eprintln!("susz: {k}: {e}");
+        exit(if e.declines() { 2 } else { 1 })
+    });
+    // Rule 1: S and S' are pinned (identity, times, SHA-256) before they
+    // are read, the bytes read are those of the pinned files, and the pins
+    // are verified before K2 is written: a file changed during the carry
+    // writes nothing
+    let pin = |f: &String| {
+        Pin::open(f).unwrap_or_else(|e| {
+            eprintln!("susz: cannot pin {f}: {e}");
+            exit(2)
+        })
+    };
+    let (ps, ps2) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| pin(s));
+        (a.join().unwrap(), pin(s2))
+    });
+    let (sb, sb2) = (map_pinned(&ps), map_pinned(&ps2));
+    let opts = carry::Options {
+        threads,
+        materialize,
+        traces,
+        hashes: Some((ps.sha256, ps2.sha256)),
+    };
+    let (out, sum) = carry::carry_opts(&sb, &kk, &sb2, &opts).unwrap_or_else(|e| {
+        eprintln!("susz: {e}");
+        exit(1)
+    });
+    for p in [&ps, &ps2] {
+        if let Err(m) = p.verify() {
+            eprintln!("susz: {m}; {k2} not written");
+            exit(2)
+        }
+    }
+    let tmp = format!("{k2}.tmp");
+    susz::cleanup::register(&tmp);
+    let obytes = out.to_bytes();
+    if let Err(e) = std::fs::write(&tmp, &obytes).and_then(|_| std::fs::rename(&tmp, k2)) {
+        susz::cleanup::remove();
+        eprintln!("susz: cannot write {k2}: {e}");
+        exit(2)
+    }
+    susz::cleanup::unregister();
+    let pct = |x: u64, n: u64| 100.0 * x as f64 / n.max(1) as f64;
+    println!(
+        "{s}: {} declarations, {} carried ({:.2} %)",
+        sum.decls,
+        sum.carried,
+        pct(sum.carried, sum.decls)
+    );
+    for r in Reason::ALL {
+        let n = sum.by_reason[r.index()];
+        if n > 0 {
+            println!(
+                "  not carried, {}: {n} ({:.2} %)",
+                r.name(),
+                pct(n, sum.decls)
+            );
+        }
+    }
+    println!(
+        "  carried by trace {}, by static key only {}; the static key alone {} ({} definitions, theorems and opaques of S without a key)",
+        sum.carried_trace,
+        sum.carried_static,
+        sum.static_alone,
+        sum.no_key
+    );
+    println!(
+        "{s2}: {} declarations: {} carried, {} to check ({} new)",
+        sum.decls_new,
+        sum.decls_new - sum.to_check,
+        sum.to_check,
+        sum.fresh
+    );
+    if let Some(n) = &sum.static_refused {
+        println!(
+            "  the static key not used: PRODUCER lists {}, a built-in it does not know",
+            susz::kompot::dotted(n)
+        );
+    }
+    println!(
+        "{k2}: {} bytes ({} bytes K); carried traces: {} listed reads, {} closure sig reads; carried by the key: {} closure reads{}",
+        obytes.len(),
+        kbytes.len(),
+        sum.listed_reads,
+        sum.closure_reads,
+        sum.key_reads,
+        if materialize {
+            ""
+        } else {
+            " (not written: --no-closure)"
+        }
+    );
+    println!(
+        "time: sha256 {:.2} s, parts {:.2} s, names {:.2} s, keys {:.2} s, rest {:.2} s",
+        sum.hash.as_secs_f64(),
+        sum.parts.as_secs_f64(),
+        sum.named.as_secs_f64(),
+        sum.keys.as_secs_f64(),
+        sum.rest.as_secs_f64()
+    );
 }
 
 // BINDING, PRODUCER, OUTCOMES and TRACES.

@@ -68,6 +68,9 @@ pub mod tag {
     pub const K_DECL: u8 = 0x10;
     /// A recursor of an inductive block, in the kernel view.
     pub const K_REC: u8 = 0x56;
+    /// A Nat literal by its little-endian digits ([`super::Enc::nat_le`]):
+    /// for comparing parts, never in a digest.
+    pub const NAT_LE: u8 = 0x2d;
 }
 
 /// Which digest: the exact one (spec 9.3), or the kernel's view of the
@@ -129,6 +132,9 @@ pub fn hex(b: &[u8]) -> String {
 pub struct Enc {
     b: Vec<u8>,
     kernel: bool,
+    /// Nat literals hashed by their little-endian digits ([`Enc::nat_le`])
+    /// instead of their decimal: not the digest, but the same equality.
+    nat_le: bool,
 }
 
 impl Default for Enc {
@@ -164,6 +170,18 @@ impl Enc {
         Enc {
             b: Vec::with_capacity(256),
             kernel: view == View::Kernel,
+            nat_le: false,
+        }
+    }
+    /// The exact view with Nat literals hashed by [`Enc::nat_le`]: node
+    /// hashes equal exactly when the exact digest's are (a literal's
+    /// minimal digits and its canonical decimal determine each other), and
+    /// no literal is converted to decimal, which for CFSG's literals of
+    /// millions of digits is nearly all of the digest's time.
+    pub fn for_parts() -> Enc {
+        Enc {
+            nat_le: true,
+            ..Enc::new()
         }
     }
     pub fn view(&self) -> View {
@@ -291,6 +309,12 @@ impl Enc {
             "not canonical decimal"
         );
         put_bytes(self.start(tag::NAT), decimal);
+        self.done()
+    }
+    /// A Nat literal by its minimal little-endian base-256 digits (Susz's
+    /// `nat`), under a tag of its own (`NAT_LE`): never part of a digest.
+    pub fn nat_le(&mut self, le: &[u8]) -> Node {
+        put_bytes(self.start(tag::NAT_LE), le);
         self.done()
     }
     pub fn str_lit(&mut self, s: &[u8]) -> Node {
@@ -475,6 +499,57 @@ impl Enc {
         }
     }
 
+    /// A declaration's `sig` (Kompot section 5): the node hash of its
+    /// encoding with the value and hints fields left out; for an inductive
+    /// block, of the whole block's encoding.
+    pub fn sig(&mut self, d: &DeclV) -> Node {
+        let t = self.decl_tag(match d {
+            DeclV::Axiom { .. } => tag::AXIOM,
+            DeclV::Def { .. } => tag::DEF,
+            DeclV::Thm { .. } => tag::THM,
+            DeclV::Opaque { .. } => tag::OPAQUE,
+            DeclV::Quot { .. } => tag::QUOT,
+            DeclV::Inductive { .. } => {
+                let h = self.decl(d);
+                return h[..16].try_into().unwrap();
+            }
+        });
+        let b = self.start(t);
+        match d {
+            DeclV::Axiom { head, is_unsafe } => {
+                put_head(b, head);
+                b.push(*is_unsafe as u8);
+            }
+            DeclV::Def {
+                head, safety, all, ..
+            } => {
+                put_head(b, head);
+                b.push(*safety);
+                put_nodes(b, all);
+            }
+            DeclV::Thm { head, all, .. } => {
+                put_head(b, head);
+                put_nodes(b, all);
+            }
+            DeclV::Opaque {
+                head,
+                is_unsafe,
+                all,
+                ..
+            } => {
+                put_head(b, head);
+                b.push(*is_unsafe as u8);
+                put_nodes(b, all);
+            }
+            DeclV::Quot { head, kind } => {
+                put_head(b, head);
+                b.push(*kind);
+            }
+            DeclV::Inductive { .. } => unreachable!(),
+        }
+        self.done()
+    }
+
     /// A declaration's digest: SHA-256 of its encoding, all 32 bytes.
     pub fn decl(&mut self, d: &DeclV) -> Hash {
         // the kernel view: each recursor's node hash, sorted (spec 9.4)
@@ -597,20 +672,20 @@ struct Page<T> {
 
 /// A table from ids below 2^32 to values, allocated a page of 2^20 entries
 /// at a time, each page exactly once: growing never copies.
-struct Paged<T> {
+pub(crate) struct Paged<T> {
     dir: Vec<Option<Box<Page<T>>>>,
     pages: u64,
     defined: u64,
 }
 
-enum SetError {
+pub(crate) enum SetError {
     Twice,
     TooLarge,
     Sparse,
 }
 
 impl<T: Copy + Default> Paged<T> {
-    fn new() -> Paged<T> {
+    pub(crate) fn new() -> Paged<T> {
         Paged {
             dir: (0..PAGES).map(|_| None).collect(),
             pages: 0,
@@ -618,7 +693,7 @@ impl<T: Copy + Default> Paged<T> {
         }
     }
     #[inline]
-    fn get(&self, id: u64) -> Option<T> {
+    pub(crate) fn get(&self, id: u64) -> Option<T> {
         if id >> 32 != 0 {
             return None;
         }
@@ -630,7 +705,7 @@ impl<T: Copy + Default> Paged<T> {
         Some(p.v[k])
     }
     #[inline]
-    fn set(&mut self, id: u64, x: T) -> Result<(), SetError> {
+    pub(crate) fn set(&mut self, id: u64, x: T) -> Result<(), SetError> {
         if id >> 32 != 0 {
             return Err(SetError::TooLarge);
         }
@@ -892,15 +967,15 @@ pub fn susz_view(
 
 // The reader checked every id: each lookup succeeds.
 #[inline]
-fn g(t: &Paged<Node>, id: u32) -> Node {
+pub(crate) fn g(t: &Paged<Node>, id: u32) -> Node {
     t.get(id as u64).expect("an id the reader checked")
 }
 
-fn list(t: &Paged<Node>, ids: &read::Ids) -> Vec<Node> {
+pub(crate) fn list(t: &Paged<Node>, ids: &read::Ids) -> Vec<Node> {
     ids.iter().map(|x| g(t, x)).collect()
 }
 
-fn susz_head(nm: &Paged<Node>, ex: &Paged<Node>, h: &read::Head) -> Head {
+pub(crate) fn susz_head(nm: &Paged<Node>, ex: &Paged<Node>, h: &read::Head) -> Head {
     Head {
         name: g(nm, h.name),
         params: list(nm, &h.params),
@@ -927,7 +1002,7 @@ fn first_name(d: &read::Decl) -> Option<u32> {
     }
 }
 
-fn susz_decl(
+pub(crate) fn susz_decl(
     nm: &Paged<Node>,
     ex: &Paged<Node>,
     d: &read::Decl,
@@ -1038,7 +1113,7 @@ fn susz_decl(
     }
 }
 
-fn susz_expr(
+pub(crate) fn susz_expr(
     enc: &mut Enc,
     e: &Expr,
     nm: &Paged<Node>,
@@ -1065,6 +1140,7 @@ fn susz_expr(
         Expr::Pi(bi, n, t, b) => enc.binder(true, *bi, &g(nm, *n), &r(t), &r(b)),
         Expr::Let(n, t, v, b) => enc.let_e(&g(nm, *n), &r(t), &r(v), &r(b)),
         // minimal little-endian bytes to canonical decimal
+        Expr::Nat(b) if enc.nat_le => enc.nat_le(b),
         Expr::Nat(b) => enc.nat(crate::format::nat_to_decimal(b).as_bytes()),
         Expr::Str(s) => enc.str_lit(s.as_bytes()),
         Expr::Proj(n, i, x) => enc.proj(&g(nm, *n), *i, &r(x)),
