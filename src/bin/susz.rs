@@ -1,4 +1,4 @@
-// The `susz` command: pack, verify, unpack, slice, axioms, digest.
+// The `susz` command: pack, verify, unpack, slice, axioms, digest, kompot.
 
 use std::process::exit;
 use susz::pack::{self, Fault, Options};
@@ -14,6 +14,7 @@ const USAGE: &str = "usage:
               [--all] [--threads N] [--quiet]
   susz digest FILE [--each] [--kernel]
   susz digest A B [--kernel]
+  susz kompot show FILE.kompot [FILE.susz] [--top N] [--sha256]
 
 pack uses all cores unless --threads N is given; the output is the same.
 pack exits 0 when OUT is written, 1 when IN is not a valid export,
@@ -49,7 +50,16 @@ declarations that differ. With --kernel it computes the kernel digest
 letE) and binder info do not count, nor the order of an inductive block's
 recursors; the output says (kernel). It exits 0 printed (or the same),
 1 different, 2 when a file is malformed, not a valid export, declined,
-unreadable or I/O.";
+unreadable or I/O.
+
+kompot show prints what a Kompot file (docs/kompot.md) says: its binding,
+the kernel build that wrote it, the outcomes counted by kind, the reads
+of its traces and the uncarryable declarations, and the N declarations
+that read the most (default 20), with their names when FILE.susz is
+given. With FILE.susz it checks that the counts are those of the Susz
+file; with --sha256 it also hashes the Susz file and checks the hash
+against the binding. It exits 0 shown, 1 FILE.kompot malformed or bound
+to another Susz file, 2 declined, unreadable or I/O.";
 
 extern "C" {
     fn _exit(code: i32) -> !;
@@ -72,6 +82,7 @@ fn main() {
         "slice" => cmd_slice(&args[1..]),
         "axioms" => cmd_axioms(&args[1..]),
         "digest" => cmd_digest(&args[1..]),
+        "kompot" => cmd_kompot(&args[1..]),
         "--version" | "-V" => println!(
             "susz {} (Susz {})",
             env!("CARGO_PKG_VERSION"),
@@ -775,4 +786,200 @@ fn digest_compare(
         )?;
     }
     Ok(false)
+}
+
+fn cmd_kompot(args: &[String]) {
+    match args.first().map(String::as_str) {
+        Some("show") => kompot_show(args),
+        _ => usage(),
+    }
+}
+
+// BINDING, PRODUCER, OUTCOMES and TRACES.
+fn kompot_show(args: &[String]) {
+    use susz::digest::{hex, printable};
+    use susz::kompot::{dotted, Kompot, Outcome};
+    let mut top = 20usize;
+    let mut check_sha = false;
+    let mut files = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--top" => {
+                i += 1;
+                top = args
+                    .get(i)
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or_else(|| usage());
+            }
+            a if a.starts_with("--top=") => {
+                top = a["--top=".len()..].parse().ok().unwrap_or_else(|| usage());
+            }
+            "--sha256" => check_sha = true,
+            a if a.starts_with('-') => usage(),
+            a => files.push(a.to_string()),
+        }
+        i += 1;
+    }
+    if files.is_empty() || files.len() > 2 || (check_sha && files.len() < 2) {
+        usage();
+    }
+    let kpath = &files[0];
+    let kbytes = std::fs::read(kpath).unwrap_or_else(|e| {
+        eprintln!("susz: cannot read {kpath}: {e}");
+        exit(2)
+    });
+    let k = Kompot::read(&kbytes).unwrap_or_else(|e| {
+        eprintln!("susz: {kpath}: {e}");
+        exit(if e.declines() { 2 } else { 1 })
+    });
+    // the Susz file: counts always, names for the table, SHA-256 if asked
+    let mut names: Vec<String> = Vec::new();
+    let mut bound = String::new();
+    if let Some(spath) = files.get(1) {
+        let sbytes = read_file(spath);
+        let side = susz::kompot::susz_side(&sbytes, true).unwrap_or_else(|f| {
+            eprintln!("susz: {spath}: {f}");
+            exit(if f.class.declines() { 2 } else { 1 })
+        });
+        let fail = |e: susz::kompot::Error| -> ! {
+            eprintln!("susz: {kpath} and {spath}: {e}");
+            exit(1)
+        };
+        k.check_counts(&side.counts).unwrap_or_else(|e| fail(e));
+        bound = format!(" (counts match {spath})");
+        if check_sha {
+            let t = std::time::Instant::now();
+            k.check_sha256(&susz::kompot::sha256(&sbytes))
+                .unwrap_or_else(|e| fail(e));
+            bound = format!(
+                " (SHA-256 and counts match {spath}, hashed in {:.2} s)",
+                t.elapsed().as_secs_f64()
+            );
+        }
+        names = side.decl_names;
+    }
+    let p = &k.producer;
+    let c = k.counts;
+    let mut out = String::new();
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "kompot {kpath}: {} bytes", kbytes.len());
+    let _ = writeln!(out, "susz sha256 {}{bound}", hex(&k.binding.susz_sha256));
+    if k.binding.carried_from != [0; 32] {
+        let _ = writeln!(out, "carried from {}", hex(&k.binding.carried_from));
+    }
+    let _ = writeln!(
+        out,
+        "counts: {} constants, {} declarations, {} names",
+        c.consts, c.decls, c.names
+    );
+    let _ = writeln!(
+        out,
+        "producer: {} {}, build {}, {} workers{}",
+        printable(&p.kernel),
+        printable(&p.version),
+        hex(&p.build),
+        p.workers,
+        if p.implicit_builtins {
+            ", implicit built-ins"
+        } else {
+            ""
+        }
+    );
+    match std::str::from_utf8(&p.settings) {
+        Ok("") => {
+            let _ = writeln!(out, "settings: none");
+        }
+        Ok(s) => {
+            let _ = writeln!(
+                out,
+                "settings: {}",
+                printable(&s.replace('\n', " ")).trim_end()
+            );
+        }
+        Err(_) => {
+            let _ = writeln!(out, "settings: {} bytes, not text", p.settings.len());
+        }
+    }
+    let b: Vec<String> = p
+        .builtins
+        .iter()
+        .map(|n| printable(&dotted(n)).into_owned())
+        .collect();
+    let _ = writeln!(out, "builtins ({}): {}", b.len(), b.join(" "));
+    let mut by = [0u64; 7];
+    for o in &k.outcomes {
+        by[*o as usize] += 1;
+    }
+    let kinds: Vec<String> = Outcome::ALL
+        .iter()
+        .filter(|o| by[**o as usize] > 0)
+        .map(|o| format!("{} {}", by[*o as usize], o.name()))
+        .collect();
+    let _ = writeln!(out, "outcomes: {}", kinds.join(", "));
+    let ts = &k.traces;
+    let (mut unc, mut rech, mut reads, mut most, mut absent) = (0u64, 0u64, 0u64, 0usize, 0u64);
+    let mut parts = [0u64; 3];
+    for t in ts {
+        unc += t.uncarryable as u64;
+        rech += t.recheck as u64;
+        reads += t.reads.len() as u64;
+        most = most.max(t.reads.len());
+        absent += t.absent.len() as u64;
+        for &x in &t.reads {
+            parts[(x & 3) as usize] += 1;
+        }
+    }
+    let n = ts.len().max(1) as f64;
+    let _ = writeln!(
+        out,
+        "traces: {reads} reads ({:.1} a declaration, at most {most}; sig {}, value {}, hints {}), {absent} absent",
+        reads as f64 / n,
+        parts[0],
+        parts[1],
+        parts[2]
+    );
+    let _ = writeln!(
+        out,
+        "uncarryable: {unc} declarations ({:.2} %); recheck: {rech} ({:.2} %)",
+        100.0 * unc as f64 / n,
+        100.0 * rech as f64 / n
+    );
+    let mut order: Vec<usize> = (0..ts.len()).collect();
+    order.sort_by_key(|&d| std::cmp::Reverse(ts[d].reads.len()));
+    let n = top.min(order.len());
+    if n > 0 {
+        let _ = writeln!(out, "the {n} that read the most:");
+        let _ = writeln!(
+            out,
+            "  {:>8} {:>8} {:>6}  {:<11} name",
+            "decl", "reads", "absent", "outcome"
+        );
+        for &d in &order[..n] {
+            let t = &ts[d];
+            let name = names
+                .get(d)
+                .map(|s| printable(s).into_owned())
+                .unwrap_or_else(|| "-".into());
+            let flag = match (t.uncarryable, t.recheck) {
+                (true, true) => " (uncarryable, recheck)",
+                (true, false) => " (uncarryable)",
+                (false, true) => " (recheck)",
+                _ => "",
+            };
+            let _ = writeln!(
+                out,
+                "  {:>8} {:>8} {:>6}  {:<11} {name}{flag}",
+                d,
+                t.reads.len(),
+                t.absent.len(),
+                k.outcomes[d].name()
+            );
+        }
+    }
+    use std::io::Write as _;
+    if let Err(e) = std::io::stdout().lock().write_all(out.as_bytes()) {
+        eprintln!("susz: cannot write: {e}");
+        exit(2);
+    }
 }

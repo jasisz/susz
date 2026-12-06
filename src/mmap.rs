@@ -54,10 +54,21 @@ impl AsRef<[u8]> for Mapped {
 /// The same happens when the system cannot read a page in (an I/O error, a
 /// network file system going away).
 pub unsafe fn open_mmap(path: impl AsRef<Path>) -> io::Result<Mapped> {
-    let mut f = fs::File::open(path)?;
+    let f = fs::File::open(path)?;
+    // SAFETY: the caller's promise above.
+    unsafe { map_file(&f) }
+}
+
+/// [`open_mmap`] of a file already open (Kompot's `Pin`).
+///
+/// # Safety
+///
+/// As [`open_mmap`].
+pub(crate) unsafe fn map_file(f: &fs::File) -> io::Result<Mapped> {
+    let mut f = f;
     if f.metadata()?.is_file() {
         // SAFETY: the caller's promise above.
-        if let Ok(m) = unsafe { memmap2::Mmap::map(&f) } {
+        if let Ok(m) = unsafe { memmap2::Mmap::map(f) } {
             return Ok(Mapped(Inner::Map(m)));
         }
     }
