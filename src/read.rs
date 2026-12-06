@@ -92,6 +92,19 @@ pub enum Class {
     /// or kind-7 one with NOREFL, NOREFL without a kind-8 one; or either
     /// section not empty.
     FlagsSection,
+    /// Bytes left over at the end of a Kompot section.
+    Leftover,
+    /// A Kompot file bound to another Susz file (its SHA-256 differs).
+    Binding,
+    /// A Kompot index (const, decl, builtin, part) not below its count.
+    Range,
+    /// A Kompot list that must be ascending without duplicates is not.
+    Order,
+    /// A Kompot flag bit that must be 0 is set.
+    Flags,
+    /// A Kompot outcome inconsistent with BINDING (5 or 6 without
+    /// `carried-from`).
+    Outcome,
 }
 
 impl Class {
@@ -133,6 +146,12 @@ impl Class {
             Counts => "counts",
             Limit => "limit",
             FlagsSection => "flags-section",
+            Leftover => "leftover",
+            Binding => "binding",
+            Class::Range => "range",
+            Class::Order => "order",
+            Class::Flags => "flags",
+            Class::Outcome => "outcome",
         }
     }
     /// Classes that decline instead of rejecting.
@@ -291,170 +310,207 @@ fn u64_at(b: &[u8], p: u64) -> u64 {
     u64::from_le_bytes(b[p as usize..p as usize + 8].try_into().unwrap())
 }
 
-impl<'a> File<'a> {
-    /// Checks the header, trailer, directory and PAD sections, in that
-    /// order (spec 4 and 8).
-    pub fn open(bytes: &'a [u8]) -> Result<File<'a>, Failure> {
-        let len = bytes.len() as u64;
-        let hd = |c, off, m: &str| Failure::new(c, Place::Header, off, 0, m);
-        if len < 8 || bytes[..8] != format::MAGIC {
-            return Err(hd(Class::Magic, 0, "not a Susz file (bad magic)"));
-        }
-        if len < format::HEADER_LEN {
-            return Err(hd(Class::Truncated, 8, "the header is cut short"));
-        }
-        let major = u16_at(bytes, 8);
-        if major != format::MAJOR {
-            return Err(hd(
-                Class::Major,
-                8,
-                &format!("major version {major}: this reader reads major 1"),
+/// What tells one framed file kind from another: Susz and Kompot share the
+/// header, trailer and directory of spec section 4 and differ in these.
+pub(crate) struct Framing {
+    /// For messages: "Susz", "Kompot".
+    pub kind: &'static str,
+    pub magic: [u8; 8],
+    pub end_magic: [u8; 4],
+    pub major: u16,
+    pub known_flags: fn(u16) -> Option<u16>,
+    pub name: fn(u16) -> String,
+    pub required: &'static [u16],
+}
+
+const SUSZ_FRAMING: Framing = Framing {
+    kind: "Susz",
+    magic: format::MAGIC,
+    end_magic: format::END_MAGIC,
+    major: format::MAJOR,
+    known_flags: format::known_flags,
+    name: format::section_name,
+    required: &[format::SEC_MAIN],
+};
+
+/// The header, trailer and directory (spec 4 and 8, in that order): the
+/// trailer's four counts, the sections, and the trailer's offset. An unknown
+/// must-understand section declines.
+pub(crate) fn frame(bytes: &[u8], fr: &Framing) -> Result<([u32; 4], Vec<Section>, u64), Failure> {
+    let len = bytes.len() as u64;
+    let hd = |c, off, m: &str| Failure::new(c, Place::Header, off, 0, m);
+    if len < 8 || bytes[..8] != fr.magic {
+        return Err(hd(
+            Class::Magic,
+            0,
+            &format!("not a {} file (bad magic)", fr.kind),
+        ));
+    }
+    if len < format::HEADER_LEN {
+        return Err(hd(Class::Truncated, 8, "the header is cut short"));
+    }
+    let major = u16_at(bytes, 8);
+    if major != fr.major {
+        return Err(hd(
+            Class::Major,
+            8,
+            &format!(
+                "major version {major}: this reader reads major {}",
+                fr.major
+            ),
+        ));
+    }
+    if u16_at(bytes, 10) != 0 {
+        return Err(hd(Class::Reserved, 10, "reserved header field is not zero"));
+    }
+    if u32_at(bytes, 12) != 0 {
+        return Err(hd(Class::Reserved, 12, "reserved header field is not zero"));
+    }
+    let tr = |c, off, m: &str| Failure::new(c, Place::Trailer, off, 0, m);
+    const MIN_TRAILER: u64 = 16 + 4 + 8;
+    if len < format::HEADER_LEN + MIN_TRAILER {
+        return Err(tr(
+            Class::Truncated,
+            format::HEADER_LEN,
+            "the file is too short for a trailer",
+        ));
+    }
+    if bytes[len as usize - 4..] != fr.end_magic {
+        return Err(tr(Class::EndMagic, len - 4, "bad end magic"));
+    }
+    let tl = u32_at(bytes, len - 8) as u64;
+    if tl < MIN_TRAILER || tl > len - format::HEADER_LEN {
+        return Err(tr(
+            Class::TrailerLength,
+            len - 8,
+            &format!("trailer length {tl} is impossible"),
+        ));
+    }
+    let ts = len - tl;
+    let n = u32_at(bytes, ts + 16) as u64;
+    if tl != MIN_TRAILER + format::ENTRY_LEN * n {
+        return Err(tr(
+            Class::TrailerLength,
+            len - 8,
+            &format!("trailer length {tl} does not hold {n} directory entries"),
+        ));
+    }
+    let counts = [
+        u32_at(bytes, ts),
+        u32_at(bytes, ts + 4),
+        u32_at(bytes, ts + 8),
+        u32_at(bytes, ts + 12),
+    ];
+    let mut sections: Vec<Section> = Vec::with_capacity(n as usize);
+    let mut at = format::HEADER_LEN;
+    for i in 0..n {
+        let e = ts + 20 + format::ENTRY_LEN * i;
+        let dir = |c, off, m: String| Failure::new(c, Place::Directory, off, i + 1, m);
+        let id = u16_at(bytes, e);
+        let flags = u16_at(bytes, e + 2);
+        if u32_at(bytes, e + 4) != 0 {
+            return Err(dir(
+                Class::Reserved,
+                e + 4,
+                "reserved entry field is not zero".into(),
             ));
         }
-        if u16_at(bytes, 10) != 0 {
-            return Err(hd(Class::Reserved, 10, "reserved header field is not zero"));
-        }
-        if u32_at(bytes, 12) != 0 {
-            return Err(hd(Class::Reserved, 12, "reserved header field is not zero"));
-        }
-        let tr = |c, off, m: &str| Failure::new(c, Place::Trailer, off, 0, m);
-        const MIN_TRAILER: u64 = 16 + 4 + 8;
-        if len < format::HEADER_LEN + MIN_TRAILER {
-            return Err(tr(
-                Class::Truncated,
-                format::HEADER_LEN,
-                "the file is too short for a trailer",
+        if flags & !format::MUST_UNDERSTAND != 0 {
+            return Err(dir(
+                Class::SectionFlags,
+                e + 2,
+                format!("flags {flags:#x} set reserved bits"),
             ));
         }
-        if bytes[len as usize - 4..] != format::END_MAGIC {
-            return Err(tr(Class::EndMagic, len - 4, "bad end magic"));
-        }
-        let tl = u32_at(bytes, len - 8) as u64;
-        if tl < MIN_TRAILER || tl > len - format::HEADER_LEN {
-            return Err(tr(
-                Class::TrailerLength,
-                len - 8,
-                &format!("trailer length {tl} is impossible"),
-            ));
-        }
-        let ts = len - tl;
-        let n = u32_at(bytes, ts + 16) as u64;
-        if tl != MIN_TRAILER + format::ENTRY_LEN * n {
-            return Err(tr(
-                Class::TrailerLength,
-                len - 8,
-                &format!("trailer length {tl} does not hold {n} directory entries"),
-            ));
-        }
-        let counts = [
-            u32_at(bytes, ts),
-            u32_at(bytes, ts + 4),
-            u32_at(bytes, ts + 8),
-            u32_at(bytes, ts + 12),
-        ];
-        let mut sections: Vec<Section> = Vec::with_capacity(n as usize);
-        let mut at = format::HEADER_LEN;
-        for i in 0..n {
-            let e = ts + 20 + format::ENTRY_LEN * i;
-            let dir = |c, off, m: String| Failure::new(c, Place::Directory, off, i + 1, m);
-            let id = u16_at(bytes, e);
-            let flags = u16_at(bytes, e + 2);
-            if u32_at(bytes, e + 4) != 0 {
-                return Err(dir(
-                    Class::Reserved,
-                    e + 4,
-                    "reserved entry field is not zero".into(),
-                ));
-            }
-            if flags & !format::MUST_UNDERSTAND != 0 {
+        if let Some(k) = (fr.known_flags)(id) {
+            if k != flags {
                 return Err(dir(
                     Class::SectionFlags,
                     e + 2,
-                    format!("flags {flags:#x} set reserved bits"),
+                    format!("{} must have flags {k}, not {flags}", (fr.name)(id)),
                 ));
             }
-            if let Some(k) = format::known_flags(id) {
-                if k != flags {
-                    return Err(dir(
-                        Class::SectionFlags,
-                        e + 2,
-                        format!(
-                            "{} must have flags {k}, not {flags}",
-                            format::section_name(id)
-                        ),
-                    ));
-                }
-            }
-            if sections.iter().any(|s| s.id == id) {
-                return Err(dir(
-                    Class::SectionDuplicate,
-                    e,
-                    format!("{} listed twice", format::section_name(id)),
-                ));
-            }
-            let offset = u64_at(bytes, e + 8);
-            let length = u64_at(bytes, e + 16);
-            if offset != at {
-                return Err(dir(
-                    Class::SectionTiling,
-                    e + 8,
-                    format!(
-                        "{} starts at {offset}, not where the one before ends ({at})",
-                        format::section_name(id)
-                    ),
-                ));
-            }
-            match offset.checked_add(length) {
-                Some(end) if end <= ts => at = end,
-                _ => {
-                    return Err(dir(
-                        Class::SectionTiling,
-                        e + 16,
-                        format!("{} runs past the trailer", format::section_name(id)),
-                    ))
-                }
-            }
-            sections.push(Section {
-                id,
-                flags,
-                offset,
-                length,
-            });
         }
-        if at != ts {
-            let (off, rec) = if n == 0 {
-                (ts + 16, 0)
-            } else {
-                (ts + 20 + format::ENTRY_LEN * (n - 1) + 16, n)
-            };
-            return Err(Failure::new(
-                Class::SectionTiling,
-                Place::Directory,
-                off,
-                rec,
-                format!("the sections end at {at}, the trailer starts at {ts}"),
+        if sections.iter().any(|s| s.id == id) {
+            return Err(dir(
+                Class::SectionDuplicate,
+                e,
+                format!("{} listed twice", (fr.name)(id)),
             ));
         }
-        if !sections.iter().any(|s| s.id == format::SEC_MAIN) {
+        let offset = u64_at(bytes, e + 8);
+        let length = u64_at(bytes, e + 16);
+        if offset != at {
+            return Err(dir(
+                Class::SectionTiling,
+                e + 8,
+                format!(
+                    "{} starts at {offset}, not where the one before ends ({at})",
+                    (fr.name)(id)
+                ),
+            ));
+        }
+        match offset.checked_add(length) {
+            Some(end) if end <= ts => at = end,
+            _ => {
+                return Err(dir(
+                    Class::SectionTiling,
+                    e + 16,
+                    format!("{} runs past the trailer", (fr.name)(id)),
+                ))
+            }
+        }
+        sections.push(Section {
+            id,
+            flags,
+            offset,
+            length,
+        });
+    }
+    if at != ts {
+        let (off, rec) = if n == 0 {
+            (ts + 16, 0)
+        } else {
+            (ts + 20 + format::ENTRY_LEN * (n - 1) + 16, n)
+        };
+        return Err(Failure::new(
+            Class::SectionTiling,
+            Place::Directory,
+            off,
+            rec,
+            format!("the sections end at {at}, the trailer starts at {ts}"),
+        ));
+    }
+    for &id in fr.required {
+        if !sections.iter().any(|s| s.id == id) {
             return Err(Failure::new(
                 Class::SectionMissing,
                 Place::Directory,
                 ts + 16,
                 0,
-                "no MAIN section",
+                format!("no {} section", (fr.name)(id)),
             ));
         }
-        for (i, s) in sections.iter().enumerate() {
-            if format::known_flags(s.id).is_none() && s.flags & format::MUST_UNDERSTAND != 0 {
-                return Err(Failure::new(
-                    Class::MustUnderstand,
-                    Place::Directory,
-                    ts + 20 + format::ENTRY_LEN * i as u64,
-                    i as u64 + 1,
-                    format!("needs section {}", s.id),
-                ));
-            }
+    }
+    for (i, s) in sections.iter().enumerate() {
+        if (fr.known_flags)(s.id).is_none() && s.flags & format::MUST_UNDERSTAND != 0 {
+            return Err(Failure::new(
+                Class::MustUnderstand,
+                Place::Directory,
+                ts + 20 + format::ENTRY_LEN * i as u64,
+                i as u64 + 1,
+                format!("needs section {}", s.id),
+            ));
         }
+    }
+    Ok((counts, sections, ts))
+}
+
+impl<'a> File<'a> {
+    /// Checks the header, trailer, directory and PAD sections, in that
+    /// order (spec 4 and 8).
+    pub fn open(bytes: &'a [u8]) -> Result<File<'a>, Failure> {
+        let (counts, sections, ts) = frame(bytes, &SUSZ_FRAMING)?;
         for (i, s) in sections.iter().enumerate() {
             if (s.id == format::SEC_FLAGS || s.id == format::SEC_NOREFL) && s.length != 0 {
                 return Err(Failure::new(

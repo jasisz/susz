@@ -10,6 +10,11 @@
 //! - [`slice`]: a Susz file cut down to some declarations and what they
 //!   depend on.
 //! - [`axioms`]: the axioms some declarations depend on.
+//! - [`kompot`]: Kompot files (docs/kompot.md): what a kernel learned
+//!   checking a Susz file, and carrying it to a new export.
+//! - [`carry`]: a Kompot file carried to a new export (`susz kompot carry`).
+//! - [`parts`]: each constant's parts (sig, value, hints) by hash, to
+//!   compare two Susz files constant by constant.
 //! - `mmap` (cargo feature `mmap`): `open_mmap`, a file's bytes through a
 //!   memory map.
 //!
@@ -18,15 +23,19 @@
 pub mod asm;
 pub mod axioms;
 pub mod canon;
+pub mod carry;
 mod closure;
 pub mod digest;
 pub mod format;
 pub mod index;
+pub mod kompot;
 #[cfg(feature = "mmap")]
 pub mod mmap;
 pub mod pack;
+pub mod parts;
 pub mod read;
 pub mod slice;
+pub mod statickey;
 pub mod unpack;
 #[doc(hidden)]
 pub mod vectors;
