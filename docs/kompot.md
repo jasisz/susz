@@ -244,8 +244,9 @@ is defined here; how a tool decides it (hashes, comparing terms) is its
 choice, since no hash is stored. Parts are defined on the exact encoding
 of Susz 9.3 with one change: the name of every binder (`forallE`, `lam`,
 `letE`) is left out, since no kernel reads it. They are not the kernel
-digest of 9.4, because a kernel reads binder info and 9.4 drops it, and
-because 9.4 takes an inductive block's recursors as a set.
+digest of 9.4: binder info stays, as a kernel MAY read it (Gruszka keeps
+it, Pestka does not), and 9.4 takes an inductive block's recursors as a
+set.
 
 - `sig`: the constant's 9.3 encoding with the `value` field and the
   `hints` field left out. For a member of an inductive block it is the

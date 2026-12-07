@@ -427,6 +427,9 @@ fn binder_names_are_not_parts() {
                 D::Axiom("A", E::Sort(1)),
                 D::Def("f", E::Sort(1), pi(n, bi), 1),
                 D::Axiom("k", app(c("f"), c("A"))),
+                // a binder in a type (sig) and in a proof
+                D::Axiom("ax", pi(n, bi)),
+                D::Thm("t", pi(n, bi), pi(n, bi)),
             ],
             false,
         )
@@ -438,6 +441,7 @@ fn binder_names_are_not_parts() {
     let implicit = parts::parts(&at("x", "implicit"), 1).unwrap();
     assert_ne!(p.consts[1].value, implicit.consts[1].value);
     assert_eq!(p.consts[1].sig, implicit.consts[1].sig);
+    assert_ne!(p.consts[3].sig, implicit.consts[3].sig);
 }
 
 #[test]

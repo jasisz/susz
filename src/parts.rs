@@ -10,8 +10,9 @@
 //!   others.
 //!
 //! The hashes are the exact digest's node hashes but for Nat literals,
-//! hashed by their little-endian digits ([`Enc::for_parts`]): the same
-//! equality without converting CFSG's huge literals to decimal.
+//! hashed by their little-endian digits (the same equality without
+//! converting CFSG's huge literals to decimal), and for binder names, left
+//! out because no kernel reads them ([`Enc::for_parts`]).
 //!
 //! MAIN is read in one thread (each expression's hash needs the ones it
 //! refers to); proof blocks, most of a big file, are hashed in parallel.
