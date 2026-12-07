@@ -23,6 +23,8 @@ enum E {
     Str(&'static str),
     /// `forallE`: binder name, binder info, type, body
     Pi(&'static str, &'static str, Box<E>, Box<E>),
+    /// `letE`: binder name, type, value, body
+    Let(&'static str, Box<E>, Box<E>, Box<E>),
 }
 
 fn c(n: &'static str) -> E {
@@ -95,6 +97,13 @@ fn export(decls: &[D], flagged: bool) -> String {
                 let b = ex(out, names, exprs, b);
                 let n = nm(out, names, n);
                 format!("\"forallE\":{{\"binderInfo\":\"{bi}\",\"body\":{b},\"name\":{n},\"type\":{t}}}")
+            }
+            E::Let(n, t, v, b) => {
+                let t = ex(out, names, exprs, t);
+                let v = ex(out, names, exprs, v);
+                let b = ex(out, names, exprs, b);
+                let n = nm(out, names, n);
+                format!("\"letE\":{{\"body\":{b},\"name\":{n},\"nondep\":false,\"type\":{t},\"value\":{v}}}")
             }
             E::Nat(k) => format!("\"natVal\":\"{k}\""),
             E::Str(x) => format!("\"strVal\":\"{x}\""),
@@ -421,12 +430,17 @@ fn a_hints_change_matters_to_readers_of_hints() {
     assert_eq!(reason(&sum, Reason::ReadChanged(Part::Hints)), 1);
 }
 
+fn let_(n: &'static str) -> E {
+    E::Let(n, Box::new(E::Sort(1)), Box::new(c("A")), Box::new(c("A")))
+}
+
 fn pi(n: &'static str, bi: &'static str) -> E {
     E::Pi(n, bi, Box::new(c("A")), Box::new(c("A")))
 }
 
-// A kernel never reads binder names (section 5): renaming a binder, as a
-// new Lean does with hygienic names, changes no part; its binder info does.
+// A kernel never reads binder names (section 5): renaming a binder
+// (forallE, letE), as a new Lean does with hygienic names, changes no
+// part; its binder info does.
 #[test]
 fn binder_names_are_not_parts() {
     let at = |n: &'static str, bi: &'static str| {
@@ -438,6 +452,8 @@ fn binder_names_are_not_parts() {
                 // a binder in a type (sig) and in a proof
                 D::Axiom("ax", pi(n, bi)),
                 D::Thm("t", pi(n, bi), pi(n, bi)),
+                // a let binder in a value and in a type
+                D::Def("l", let_(n), let_(n), 1),
             ],
             false,
         )
@@ -1713,6 +1729,13 @@ fn carry_is_the_same_on_one_thread_and_on_four() {
         );
         assert_eq!(k1.key, kn.key);
         assert_eq!(k1.sig_key, kn.sig_key);
+        // keys are the same whatever the segments of the heights: small
+        // ones cross many segment boundaries in 6000 declarations
+        for seg in [512, 1000] {
+            let ks = susz::statickey::keys_in(&pn, &nn, threads, seg);
+            assert_eq!(k1.key, ks.key, "segments of {seg}");
+            assert_eq!(k1.sig_key, ks.sig_key, "segments of {seg}");
+        }
         assert!(k1.key.iter().filter(|k| k.is_some()).count() > 6000);
     }
     // K for S: every seventh declaration uncarryable (the static key may
@@ -1745,14 +1768,16 @@ fn carry_is_the_same_on_one_thread_and_on_four() {
     // both layers and both outcomes were used
     assert!(sa.carried_trace > 0 && sa.carried_static > 0);
     assert!(sa.to_check > 0);
-    // the allow-lists of every carried declaration, on any number of
-    // threads, are the same, and none is empty but an untraced one's
-    let allow = allow_of(&s2, &a.producer);
+    // the allow-lists of every carried declaration are the same on one
+    // thread and on four, each derived cold (a fresh Allow, nothing
+    // walked yet), and some untraced declaration's Merkle closure is not
+    // empty
     let ds: Vec<u32> = (0..a.outcomes.len() as u32)
         .filter(|&d| a.outcomes[d as usize] == Outcome::Carried)
         .collect();
-    let one = allow.reads_all(&ds, |d| &a.traces[d as usize], 1).unwrap();
-    assert_eq!(one, allow.reads_all(&ds, |d| &a.traces[d as usize], 4).unwrap());
+    let one = allow_of(&s2, &a.producer).reads_all(&ds, |d| &a.traces[d as usize], 1).unwrap();
+    let four = allow_of(&s2, &a.producer).reads_all(&ds, |d| &a.traces[d as usize], 4).unwrap();
+    assert_eq!(one, four);
     assert!(ds
         .iter()
         .zip(&one)

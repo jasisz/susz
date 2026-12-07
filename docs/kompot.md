@@ -269,6 +269,8 @@ hash a natural number literal by any injective encoding of its value
 equality. Constants are matched between two Susz files by name, compared
 by value.
 
+Binder names are left out of parts, but a kernel may still see them: Gruszka keeps its term nodes 1:1 with MAIN ids, and MAIN ids tell apart terms that differ only in binder names. A renaming can then change which terms share a node, and so which reads a check makes, without changing any part. A carried trace may then miss a read the new check makes; the trap fails closed on it (a false alarm, the declaration checked again), and no verdict is wrong.
+
 ## 6. TRACES
 
 One record per declaration, in declaration order:
@@ -492,8 +494,9 @@ a `Source` gives: the kernel's own loaded terms, or MAIN read again):
   (empty parts included: the key covers them, and a kernel may open them,
   as Gruszka opens a recursor's).
 
-It needs S''s parts and the names of its records, which a check with K'
-builds once, and only when its sample is not empty.
+The reader of the sample derives it from the names of S''s records,
+only for the declarations its sample reaches, once per check and only
+when the sample is not empty; it builds no parts.
 
 `carry` pins S and S' (rule 1) before it reads them and verifies the
 pins before it writes K'.
@@ -647,7 +650,7 @@ included) for the rest.
      failure.
    - mutation tests: for parts in and out of D's carried allow-list
      (closure derived as for the trap), a mutated S' with only that part changed MUST make D
-     uncarried exactly when the part is in the trace. They test `carry` against the traces, not whether the
+     uncarried exactly when the part is in its derived allow-list. They test `carry` against the traces, not whether the
      traces are complete; only the trap tests that.
    - static key tests: on a kernel's K of S, every constant a trace of an
      accepted definition, theorem or opaque lists a read of is in its

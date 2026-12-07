@@ -32,7 +32,9 @@ fn main() {
         .filter(|&d| new.outcomes[d as usize] == Outcome::Carried)
         .collect();
     let t = std::time::Instant::now();
-    let got = allow.reads_all(&ds, |d| &new.traces[d as usize], threads).unwrap();
+    let got = allow
+        .reads_all(&ds, |d| &new.traces[d as usize], threads)
+        .unwrap();
     let derived = t.elapsed();
     let (mut bad, mut untraced, mut reads, mut listed) = (0usize, 0usize, 0usize, 0usize);
     for (&d, g) in ds.iter().zip(&got) {

@@ -15,6 +15,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// The trap's allow-lists, derived by the reader of a sample ([`crate::allow`]).
+pub use crate::allow::Allow;
+
 /// Why a declaration of S is not carried, the first reason found, in the
 /// order of section 7's conditions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -330,8 +333,9 @@ pub fn carry_opts(
     };
     // in parallel, by chunks of declarations: (d, verdict, K' trace)
     let next = AtomicUsize::new(0);
-    // small chunks: a declaration's closure may be far larger than most
-    // (no verdict depends on which thread computes it)
+    // small chunks: one declaration's walk (its closure, compared for the
+    // carry, never written) may be far longer than most (no verdict
+    // depends on which thread computes it)
     const CHUNK: usize = 64;
     let results: Vec<Vec<(u32, Verdict)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads.min(nd.div_ceil(CHUNK)).max(1))
@@ -658,4 +662,3 @@ impl Cx<'_> {
     }
 }
 
-pub use crate::allow::Allow;

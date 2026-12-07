@@ -52,7 +52,9 @@ pub struct FileSource<'b> {
 
 impl<'b> FileSource<'b> {
     pub fn new(bytes: &'b [u8]) -> Result<FileSource<'b>, crate::digest::Error> {
-        Ok(FileSource { t: Terms::read(bytes)? })
+        Ok(FileSource {
+            t: Terms::read(bytes)?,
+        })
     }
     pub fn terms(&self) -> &Terms<'b> {
         &self.t
@@ -81,7 +83,9 @@ impl Source for FileSource<'_> {
     fn names(&self, d: u32, value: bool, out: &mut Vec<u32>) -> Result<u8, String> {
         let mut seen: HashSet<u32, BuildFx> = HashSet::default();
         let mut stack = Vec::new();
-        self.t.walk(d, value, &mut seen, &mut stack, out).map_err(|e| e.to_string())
+        self.t
+            .walk(d, value, &mut seen, &mut stack, out)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -90,12 +94,15 @@ type Names = Arc<(Box<[u32]>, u8)>;
 
 const SHARDS: usize = 64;
 
+/// One shard of the names asked so far, by (declaration, value).
+type Shard = RwLock<HashMap<(u32, bool), Names, BuildFx>>;
+
 /// The allow-lists of the sample, from a [`Source`]. Names are asked of
 /// the source once per declaration and part (sig, value), when a walk
 /// first reaches them.
 pub struct Allow<'s> {
     src: &'s dyn Source,
-    memo: Vec<RwLock<HashMap<(u32, bool), Names, BuildFx>>>,
+    memo: Vec<Shard>,
     walked: AtomicUsize,
     error: Mutex<Option<String>>,
     /// The declarations of S' that declare a name of section 3.1's list,
@@ -112,12 +119,17 @@ impl<'s> Allow<'s> {
     /// For S' given by `src`, with `producer`, K''s.
     pub fn new(src: &'s dyn Source, producer: &kompot::Producer) -> Allow<'s> {
         let implicit = if producer.implicit_builtins {
-            kompot::IMPLICIT_BUILTINS.iter().filter_map(|n| src.declaring(n)).collect()
+            kompot::IMPLICIT_BUILTINS
+                .iter()
+                .filter_map(|n| src.declaring(n))
+                .collect()
         } else {
             Vec::new()
         };
-        let implied_decl =
-            statickey::IMPLIED.iter().map(|n| src.declaring(n).unwrap_or(UNDECLARED)).collect();
+        let implied_decl = statickey::IMPLIED
+            .iter()
+            .map(|n| src.declaring(n).unwrap_or(UNDECLARED))
+            .collect();
         let decls_of = |names: &[Vec<&str>]| {
             let mut v: Vec<u32> = names.iter().filter_map(|n| src.declaring(n)).collect();
             v.sort_unstable();
@@ -130,11 +142,18 @@ impl<'s> Allow<'s> {
             decls_of(&nat(statickey::NAT_OPS)),
             decls_of(&nat(statickey::NAT_DECISIONS)),
             decls_of(&nat(statickey::NAT_CTORS)),
-            decls_of(&statickey::STR_CTORS.iter().map(|n| n.to_vec()).collect::<Vec<_>>()),
+            decls_of(
+                &statickey::STR_CTORS
+                    .iter()
+                    .map(|n| n.to_vec())
+                    .collect::<Vec<_>>(),
+            ),
         ];
         Allow {
             src,
-            memo: (0..SHARDS).map(|_| RwLock::new(HashMap::default())).collect(),
+            memo: (0..SHARDS)
+                .map(|_| RwLock::new(HashMap::default()))
+                .collect(),
             walked: AtomicUsize::new(0),
             error: Mutex::new(None),
             implicit,
@@ -214,8 +233,9 @@ impl<'s> Allow<'s> {
                             if lo >= ds.len() {
                                 return out;
                             }
-                            for i in lo..(lo + CHUNK).min(ds.len()) {
-                                out.push((i, self.reads_one(ds[i], trace(ds[i]))));
+                            let hi = (lo + CHUNK).min(ds.len());
+                            for (i, &d) in ds[lo..hi].iter().enumerate() {
+                                out.push((lo + i, self.reads_one(d, trace(d))));
                             }
                         }
                     })
@@ -290,7 +310,8 @@ impl<'s> Allow<'s> {
     /// of its sig and value (`full`) or of its sig only.
     fn implied(&self, y: u32, full: bool) -> u32 {
         let (sig, ls) = &*self.names(y, false);
-        let any = |l: &[u32], t: &[u32]| !t.is_empty() && l.iter().any(|x| t.binary_search(x).is_ok());
+        let any =
+            |l: &[u32], t: &[u32]| !t.is_empty() && l.iter().any(|x| t.binary_search(x).is_ok());
         let of = |l: &[u32]| Named3 {
             nat_op: any(l, &self.triggers[0]),
             nat_dec: any(l, &self.triggers[1]),

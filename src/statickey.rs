@@ -15,7 +15,7 @@
 
 use crate::kompot::{name, Component};
 use crate::parts::{
-    self, by_levels, same_segment, Named, Parts, Slots, LIT_NAT_SIG, LIT_NAT_VAL, LIT_STR_SIG,
+    self, by_levels_in, same_segment_of, Named, Parts, Slots, LIT_NAT_SIG, LIT_NAT_VAL, LIT_STR_SIG,
     LIT_STR_VAL, UNDECLARED,
 };
 use sha2::{Digest, Sha256};
@@ -245,6 +245,13 @@ pub fn keys(p: &Parts, n: &Named) -> Keys {
 /// a segment are independent and hashed in parallel. A key is a function of the
 /// declarations it hashes, whatever the order they are hashed in.
 pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
+    keys_in(p, n, threads, parts::SEGMENT)
+}
+
+/// [`keys_threads`] with segments of `segment` declarations (tests: the
+/// keys are the same whatever the segments).
+#[doc(hidden)]
+pub fn keys_in(p: &Parts, n: &Named, threads: usize, segment: usize) -> Keys {
     let nd = p.decls();
     let Implied {
         implied,
@@ -264,7 +271,7 @@ pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
         let mut h = 0;
         let d32 = d as u32;
         let mut dep = |x: u32| {
-            if x < d32 && same_segment(x as usize, d) {
+            if x < d32 && same_segment_of(segment, x as usize, d) {
                 h = h.max(height[x as usize] + 1);
             }
         };
@@ -290,7 +297,7 @@ pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
             implied_decl: &implied_decl,
         };
         let (sets, view, tag) = (&sets, &view, &tag());
-        by_levels(threads, &height, Vec::new, |deps, d| {
+        by_levels_in(segment, threads, &height, Vec::new, |deps, d| {
             let (full_set, sig_set) = sets[d];
             let d = d as u32;
             let (sig, val) = (n.sig.get(d), n.val.get(d));

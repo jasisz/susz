@@ -301,10 +301,17 @@ impl digest::Nodes for Done<'_> {
 /// Items of [`by_levels`] are taken in segments of this many, in order.
 pub(crate) const SEGMENT: usize = 1 << 18;
 
-/// Whether items `i` and `j` of [`by_levels`] are in the same segment.
+/// Whether items `i` and `j` of [`by_levels`] are in the same segment
+/// of [`SEGMENT`] items.
 #[inline]
 pub(crate) fn same_segment(i: usize, j: usize) -> bool {
-    i / SEGMENT == j / SEGMENT
+    same_segment_of(SEGMENT, i, j)
+}
+
+/// Whether items `i` and `j` are in the same segment of `segment` items.
+#[inline]
+pub(crate) fn same_segment_of(segment: usize, i: usize, j: usize) -> bool {
+    i / segment == j / segment
 }
 
 /// Runs `job(state, i)` once for every item `i < level.len()`, where item
@@ -328,7 +335,23 @@ pub(crate) fn same_segment(i: usize, j: usize) -> bool {
 /// whole of a big file would read them from all over its tables, out of
 /// every cache. In a segment, the items one level reads were mostly
 /// written a moment ago.
+///
+/// A panic in a job does not leave the other threads waiting: every
+/// thread stops taking jobs and still passes every barrier, and the panic
+/// is raised again once all have stopped.
 pub(crate) fn by_levels<S>(
+    threads: usize,
+    level: &[u32],
+    init: impl Fn() -> S + Sync,
+    job: impl Fn(&mut S, usize) + Sync,
+) {
+    by_levels_in(SEGMENT, threads, level, init, job)
+}
+
+/// [`by_levels`] with segments of `segment` items (tests take small ones,
+/// to cross segments on small inputs).
+pub(crate) fn by_levels_in<S>(
+    segment: usize,
     threads: usize,
     level: &[u32],
     init: impl Fn() -> S + Sync,
@@ -336,9 +359,9 @@ pub(crate) fn by_levels<S>(
 ) {
     let n = level.len();
     // a level with fewer items than this is not shared out
-    const PAR_MIN: usize = 2048;
+    let par_min: usize = 2048.min(segment / 4).max(1);
     const CHUNK: usize = 128;
-    if threads <= 1 || n < PAR_MIN {
+    if threads <= 1 || n < par_min {
         let mut st = init();
         for i in 0..n {
             job(&mut st, i);
@@ -351,8 +374,8 @@ pub(crate) fn by_levels<S>(
     let mut order = vec![0u32; n];
     let mut steps: Vec<(usize, usize, bool)> = Vec::new();
     let mut start: Vec<usize> = Vec::new();
-    for s0 in (0..n).step_by(SEGMENT) {
-        let seg = &level[s0..(s0 + SEGMENT).min(n)];
+    for s0 in (0..n).step_by(segment) {
+        let seg = &level[s0..(s0 + segment).min(n)];
         let top = seg.iter().copied().max().unwrap_or(0) as usize;
         start.clear();
         start.resize(top + 2, s0);
@@ -372,7 +395,7 @@ pub(crate) fn by_levels<S>(
             if hi == lo {
                 continue;
             }
-            let shared = hi - lo >= PAR_MIN;
+            let shared = hi - lo >= par_min;
             match steps.last_mut() {
                 Some(s) if !shared && !s.2 => s.1 = hi,
                 _ => steps.push((lo, hi, shared)),
@@ -383,32 +406,47 @@ pub(crate) fn by_levels<S>(
     let threads = threads.min(n.div_ceil(CHUNK));
     let next: Vec<AtomicUsize> = steps.iter().map(|s| AtomicUsize::new(s.0)).collect();
     let barrier = std::sync::Barrier::new(threads);
-    let (order, steps, next, barrier, init, job) = (&order, &steps, &next, &barrier, &init, &job);
+    // the first panic of a job; once set, no thread takes another job
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let panic: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>> = std::sync::Mutex::new(None);
+    let (order, steps, next, barrier, init, job, failed, panic) =
+        (&order, &steps, &next, &barrier, &init, &job, &failed, &panic);
     std::thread::scope(|sc| {
         for w in 0..threads {
             sc.spawn(move || {
-                let mut st = init();
+                let mut st = None;
                 for (s, &(lo, hi, shared)) in steps.iter().enumerate() {
-                    if shared {
-                        loop {
-                            let a = next[s].fetch_add(CHUNK, Ordering::Relaxed);
-                            if a >= hi {
-                                break;
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let st = st.get_or_insert_with(init);
+                        if shared {
+                            loop {
+                                let a = next[s].fetch_add(CHUNK, Ordering::Relaxed);
+                                if a >= hi || failed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                for &i in &order[a..(a + CHUNK).min(hi)] {
+                                    job(st, i as usize);
+                                }
                             }
-                            for &i in &order[a..(a + CHUNK).min(hi)] {
-                                job(&mut st, i as usize);
+                        } else if w == 0 && !failed.load(Ordering::Relaxed) {
+                            for &i in &order[lo..hi] {
+                                job(st, i as usize);
                             }
                         }
-                    } else if w == 0 {
-                        for &i in &order[lo..hi] {
-                            job(&mut st, i as usize);
-                        }
+                    }));
+                    if let Err(e) = r {
+                        failed.store(true, Ordering::Relaxed);
+                        panic.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
                     }
                     barrier.wait();
                 }
             });
         }
     });
+    let first = panic.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(e) = first {
+        std::panic::resume_unwind(e);
+    }
 }
 
 /// The parts of every constant of a Susz file, reading it with every
@@ -1278,6 +1316,63 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Levels as a file gives them: each item depends on a few before it,
+    /// its level one above theirs in its segment.
+    fn levels(n: usize, segment: usize) -> (Vec<u32>, Vec<Vec<usize>>) {
+        let mut level = vec![0u32; n];
+        let mut deps = vec![Vec::new(); n];
+        for i in 0..n {
+            for d in [1, 3, 7 + i % 13, 300] {
+                if d <= i {
+                    deps[i].push(i - d);
+                }
+            }
+            level[i] = deps[i]
+                .iter()
+                .filter(|&&j| same_segment_of(segment, i, j))
+                .map(|&j| level[j] + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        (level, deps)
+    }
+
+    #[test]
+    fn by_levels_runs_every_item_after_its_dependencies_across_segments() {
+        for (segment, threads) in [(512, 4), (1000, 3), (SEGMENT, 4)] {
+            let n = 5 * segment.min(4096) + 77;
+            let (level, deps) = levels(n, segment);
+            let done: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+            let late = AtomicBool::new(false);
+            let runs = AtomicUsize::new(0);
+            by_levels_in(segment, threads, &level, || (), |_, i| {
+                if deps[i].iter().any(|&j| !done[j].load(Ordering::SeqCst)) {
+                    late.store(true, Ordering::SeqCst);
+                }
+                runs.fetch_add(1, Ordering::SeqCst);
+                done[i].store(true, Ordering::SeqCst);
+            });
+            assert!(!late.load(Ordering::SeqCst), "segment {segment}: a job before its dependency");
+            assert_eq!(runs.load(Ordering::SeqCst), n);
+            assert!(done.iter().all(|x| x.load(Ordering::SeqCst)));
+        }
+    }
+
+    #[test]
+    fn a_panicking_job_fails_by_levels_and_hangs_no_thread() {
+        let (level, _) = levels(4 * 512 + 9, 512);
+        let r = std::panic::catch_unwind(|| {
+            by_levels_in(512, 4, &level, || (), |_, i| {
+                if i == 1500 {
+                    panic!("job 1500");
+                }
+            })
+        });
+        let e = r.expect_err("the panic is raised again");
+        assert_eq!(e.downcast_ref::<&str>(), Some(&"job 1500"));
+    }
 
     #[test]
     fn par_sort_sorts_as_sort_unstable() {
