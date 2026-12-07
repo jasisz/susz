@@ -9,10 +9,14 @@
 use crate::digest;
 use crate::kompot::{self, Binding, Counts, Kompot, Outcome, Part, Trace};
 use crate::parts::{self, Named, Parts};
+use crate::read;
 use crate::statickey::{self, Keys};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+
+/// The trap's allow-lists, derived by the reader of a sample ([`crate::allow`]).
+pub use crate::allow::Allow;
 
 /// Why a declaration of S is not carried, the first reason found, in the
 /// order of section 7's conditions.
@@ -111,19 +115,17 @@ pub struct Summary {
     pub decls_new: u64,
     pub to_check: u64,
     pub fresh: u64,
-    /// Reads written for the carried declarations: listed (renumbered),
-    /// and closure `sig` reads materialized beside them.
+    /// Reads written for the carried declarations: the listed ones,
+    /// renumbered (the closure is not written: the reader of a sample
+    /// derives it, [`Allow`]).
     pub listed_reads: u64,
-    pub closure_reads: u64,
-    /// Reads written for the declarations carried by the static key: the
-    /// Merkle closure of section 7.2, materialized for the trap.
-    pub key_reads: u64,
     /// The static layer was not used: PRODUCER lists this built-in, which
     /// the static key does not know (section 7.2).
     pub static_refused: Option<crate::kompot::Name>,
     /// Wall time of the steps: SHA-256 of both files, parts of both,
-    /// names of both files' records, static keys of both, the rest
-    /// (closures included).
+    /// names of both files' records (computed at the same time as the
+    /// parts: the two overlap), static keys of both, the rest (closures
+    /// included).
     pub hash: Duration,
     pub parts: Duration,
     pub named: Duration,
@@ -154,27 +156,15 @@ impl std::error::Error for Error {}
 /// Carries K, bound to `s`, to `s2` (section 7). Both files are read with
 /// every check a reader makes without types (structure, and rule P in
 /// proof blocks): a file with any failure is refused. Returns K' and a
-/// summary. Each carried trace has its closure materialized (section 7.1).
+/// summary. A carried trace keeps its listed reads only: the trap's
+/// allow-list of a sampled declaration is derived from S' by [`Allow`].
 pub fn carry(s: &[u8], k: &Kompot, s2: &[u8], threads: usize) -> Result<(Kompot, Summary), Error> {
-    carry_with(s, k, s2, threads, true)
-}
-
-/// [`carry`], with the closure written into K' (`materialize`, what
-/// section 7.1 requires) or not (for measuring what it costs).
-pub fn carry_with(
-    s: &[u8],
-    k: &Kompot,
-    s2: &[u8],
-    threads: usize,
-    materialize: bool,
-) -> Result<(Kompot, Summary), Error> {
     carry_opts(
         s,
         k,
         s2,
         &Options {
             threads,
-            materialize,
             ..Options::default()
         },
     )
@@ -184,9 +174,6 @@ pub fn carry_with(
 #[derive(Debug, Clone)]
 pub struct Options {
     pub threads: usize,
-    /// Write the closures into K' (section 7.1 requires it; off only to
-    /// measure what it costs).
-    pub materialize: bool,
     /// Use the trace layer (off: the static key alone, to test it).
     pub traces: bool,
     /// The SHA-256 of S and of S', when the caller took them already (a
@@ -199,7 +186,6 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             threads: 1,
-            materialize: true,
             traces: true,
             hashes: None,
         }
@@ -213,8 +199,7 @@ pub fn carry_opts(
     s2: &[u8],
     o: &Options,
 ) -> Result<(Kompot, Summary), Error> {
-    let (threads, materialize) = (o.threads, o.materialize);
-    let threads = threads.max(1);
+    let threads = o.threads.max(1);
     let traces = &k.traces;
     let mut sum = Summary::default();
     let t = Instant::now();
@@ -227,14 +212,35 @@ pub fn carry_opts(
     };
     sum.hash = t.elapsed();
     k.check_sha256(&h).map_err(Error::Kompot)?;
-    let t = Instant::now();
-    // both files at once: each reads MAIN in one thread
-    let (p, p2) = std::thread::scope(|sc| {
-        let a = sc.spawn(|| parts::parts(s, threads));
-        let b = parts::parts(s2, threads);
-        (a.join().unwrap(), b)
+    // Both files at once, and of each its parts and the names of its
+    // records at once: each of the four reads MAIN in one thread, so they
+    // overlap (the names only for files read by the same rules, known
+    // from their sections). Failures are reported in the order they were
+    // when the four ran one after another: S's parts, S''s, the counts,
+    // then the names.
+    let fl = |b: &[u8]| read::File::open(b).ok().map(|f| parts::flavour(&f));
+    let named_too = matches!((fl(s), fl(s2)), (Some(a), Some(b)) if a == b);
+    let timed = |f: &dyn Fn() -> Result<Named, digest::Error>| {
+        let t = Instant::now();
+        (f(), t.elapsed())
+    };
+    let ((p, tp), (p2, tp2), named_both) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| {
+            let t = Instant::now();
+            (parts::parts(s, threads), t.elapsed())
+        });
+        let b = sc.spawn(|| {
+            let t = Instant::now();
+            (parts::parts(s2, threads), t.elapsed())
+        });
+        let named = named_too.then(|| {
+            let c = sc.spawn(|| timed(&|| parts::named(s, threads)));
+            let d = timed(&|| parts::named(s2, threads));
+            (c.join().unwrap(), d)
+        });
+        (a.join().unwrap(), b.join().unwrap(), named)
     });
-    sum.parts = t.elapsed();
+    sum.parts = tp.max(tp2);
     let p = p.map_err(|e| Error::Susz(0, e))?;
     let p2 = p2.map_err(|e| Error::Susz(1, e))?;
     k.check_counts(&counts(&p)).map_err(Error::Kompot)?;
@@ -243,25 +249,24 @@ pub fn carry_opts(
     // (section 7.2)
     sum.static_refused = statickey::unknown_builtin(&k.producer.builtins).cloned();
     let static_ok = sum.static_refused.is_none();
-    let t = Instant::now();
-    let (named, named2) = if same_flavour {
-        let (a, b) = std::thread::scope(|sc| {
-            let a = sc.spawn(|| parts::named(s, threads));
-            (a.join().unwrap(), parts::named(s2, threads))
-        });
-        (
-            a.map_err(|e| Error::Susz(0, e))?,
-            b.map_err(|e| Error::Susz(1, e))?,
-        )
-    } else {
-        (Named::default(), Named::default())
+    let (named, named2) = match (same_flavour, named_both) {
+        (true, Some(((a, ta), (b, tb)))) => {
+            sum.named = ta.max(tb);
+            (
+                a.map_err(|e| Error::Susz(0, e))?,
+                b.map_err(|e| Error::Susz(1, e))?,
+            )
+        }
+        _ => (Named::default(), Named::default()),
     };
-    sum.named = t.elapsed();
     let t = Instant::now();
     let (keys, keys2) = if same_flavour {
         std::thread::scope(|sc| {
-            let a = sc.spawn(|| statickey::keys(&p, &named));
-            (a.join().unwrap(), statickey::keys(&p2, &named2))
+            let a = sc.spawn(|| statickey::keys_threads(&p, &named, threads));
+            (
+                a.join().unwrap(),
+                statickey::keys_threads(&p2, &named2, threads),
+            )
         })
     } else {
         (Keys::default(), Keys::default())
@@ -271,16 +276,16 @@ pub fn carry_opts(
     let nd = p.decls();
     // per declaration of S: the declaration of S' with the same first
     // name and an equal sig (a block's sig covers all its members), or NONE
-    let sig2: Vec<u32> = (0..nd as u32)
-        .map(|y| {
-            let a = &p.consts[p.decl_consts(y).start as usize];
-            match p2.lookup(&a.name) {
-                Some(c2) if p2.consts[c2 as usize].sig == a.sig => p2.decl_of(c2),
-                Some(_) => SIG_CHANGED,
-                None => NONE,
-            }
-        })
-        .collect();
+    // (lookups by name in a sorted table: one per declaration, in
+    // parallel, as is `d2_of`)
+    let sig2: Vec<u32> = parts::par_map(threads, nd, |y| {
+        let a = &p.consts[p.decl_consts(y as u32).start as usize];
+        match p2.lookup(&a.name) {
+            Some(c2) if p2.consts[c2 as usize].sig == a.sig => p2.decl_of(c2),
+            Some(_) => SIG_CHANGED,
+            None => NONE,
+        }
+    });
     let builtins: Vec<Option<u32>> = k
         .producer
         .builtins
@@ -306,14 +311,12 @@ pub fn carry_opts(
 
     let n2 = p2.decls();
     // the declaration of S' whose first name is D's
-    let d2_of: Vec<Option<u32>> = (0..nd as u32)
-        .map(|d| {
-            let first = p.decl_consts(d).start;
-            p2.lookup(&p.consts[first as usize].name)
-                .filter(|&c| p2.decl_consts(p2.decl_of(c)).start == c)
-                .map(|c| p2.decl_of(c))
-        })
-        .collect();
+    let d2_of: Vec<Option<u32>> = parts::par_map(threads, nd, |d| {
+        let first = p.decl_consts(d as u32).start;
+        p2.lookup(&p.consts[first as usize].name)
+            .filter(|&c| p2.decl_consts(p2.decl_of(c)).start == c)
+            .map(|c| p2.decl_of(c))
+    });
     let cx = Cx {
         k,
         p: &p,
@@ -325,14 +328,15 @@ pub fn carry_opts(
         same_flavour,
         static_ok,
         traces_on: o.traces,
-        materialize,
         keys: &keys,
         keys2: &keys2,
-        named2: &named2,
     };
     // in parallel, by chunks of declarations: (d, verdict, K' trace)
     let next = AtomicUsize::new(0);
-    const CHUNK: usize = 512;
+    // small chunks: one declaration's walk (its closure, compared for the
+    // carry, never written) may be far longer than most (no verdict
+    // depends on which thread computes it)
+    const CHUNK: usize = 64;
     let results: Vec<Vec<(u32, Verdict)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads.min(nd.div_ceil(CHUNK)).max(1))
             .map(|_| {
@@ -342,12 +346,6 @@ pub fn carry_opts(
                         gen: 0,
                         stack: Vec::new(),
                         members: Vec::new(),
-                    };
-                    let mut kw = KeyWalk {
-                        sig: Vec::new(),
-                        full: Vec::new(),
-                        gen: 0,
-                        stack: Vec::new(),
                     };
                     let mut out = Vec::new();
                     loop {
@@ -364,21 +362,7 @@ pub fn carry_opts(
                                 Err(Reason::Untraced)
                             };
                             let by_key = cx.by_key(d, d2);
-                            // the Merkle closure, for the trap (section 7.1)
-                            let key_reads = match (&tr, by_key, d2) {
-                                (Err(_), true, Some(d2)) if cx.materialize => {
-                                    cx.key_closure(d2, &mut kw)
-                                }
-                                _ => Vec::new(),
-                            };
-                            out.push((
-                                d,
-                                Verdict {
-                                    trace: tr,
-                                    by_key,
-                                    key_reads,
-                                },
-                            ));
+                            out.push((d, Verdict { trace: tr, by_key }));
                         }
                     }
                 })
@@ -409,16 +393,14 @@ pub fn carry_opts(
             Err(r) => {
                 sum.by_reason[r.index()] += 1;
                 if v.by_key {
-                    // the floor: carried by the static key, no trace; its
-                    // Merkle closure listed for the trap
+                    // the floor: carried by the static key, no trace (the
+                    // trap of a sample derives its Merkle closure, [`Allow`])
                     let d2 = d2_of[d as usize].unwrap();
                     sum.carried += 1;
                     sum.carried_static += 1;
-                    sum.key_reads += v.key_reads.len() as u64;
                     outcomes[d2 as usize] = Outcome::Carried;
                     traces2[d2 as usize] = Trace {
                         untraced: true,
-                        reads: v.key_reads,
                         ..Trace::default()
                     };
                 }
@@ -427,9 +409,7 @@ pub fn carry_opts(
                 let d2 = d2_of[d as usize].unwrap();
                 sum.carried += 1;
                 sum.carried_trace += 1;
-                let listed = traces[d as usize].reads.len() as u64;
-                sum.listed_reads += listed;
-                sum.closure_reads += t2.reads.len() as u64 - listed.min(t2.reads.len() as u64);
+                sum.listed_reads += t2.reads.len() as u64;
                 outcomes[d2 as usize] = Outcome::Carried;
                 traces2[d2 as usize] = t2;
             }
@@ -477,16 +457,6 @@ struct Walk {
 struct Verdict {
     trace: Result<Trace, Reason>,
     by_key: bool,
-    key_reads: Vec<u64>,
-}
-
-/// A worker's walk of a Merkle closure in S': per declaration of S', the
-/// generation it was reached in by its sig key and by its key.
-struct KeyWalk {
-    sig: Vec<u32>,
-    full: Vec<u32>,
-    gen: u32,
-    stack: Vec<(u32, bool)>,
 }
 
 /// What every declaration's verdict needs.
@@ -501,10 +471,8 @@ struct Cx<'a> {
     same_flavour: bool,
     static_ok: bool,
     traces_on: bool,
-    materialize: bool,
     keys: &'a Keys,
     keys2: &'a Keys,
-    named2: &'a Named,
 }
 
 impl Cx<'_> {
@@ -523,83 +491,6 @@ impl Cx<'_> {
             && statickey::keyed_kind(self.named.kinds[d as usize])
             && self.keys.key[d as usize].is_some()
             && self.keys.key[d as usize] == self.keys2.key[d2 as usize]
-    }
-
-    /// The Merkle closure of declaration `d2` of S' as read entries of K'
-    /// (section 7.1): what its key hashes, made visible to the trap. Every
-    /// declaration the key reaches, but `d2`, by a `sig` read of its first
-    /// constant (the whole declaration visible); of `d2` and of every
-    /// declaration reached by its key (not an opaque's sig key), the
-    /// `value` and `hints` of each constant (empty for an axiom or an
-    /// inductive, whose key covers them all the same; a kernel may open
-    /// them). Reached: the names of the records (of the sig names only
-    /// for a sig key) and the declarations of the implied names.
-    fn key_closure(&self, d2: u32, w: &mut KeyWalk) -> Vec<u64> {
-        let (p2, n2, k2) = (self.p2, self.named2, self.keys2);
-        let n = p2.decls();
-        if w.sig.len() != n {
-            w.sig = vec![0; n];
-            w.full = vec![0; n];
-            w.gen = 0;
-        }
-        w.gen = w.gen.wrapping_add(1);
-        if w.gen == 0 {
-            w.sig.iter_mut().for_each(|x| *x = 0);
-            w.full.iter_mut().for_each(|x| *x = 0);
-            w.gen = 1;
-        }
-        let gen = w.gen;
-        let mut reads = Vec::new();
-        w.stack.clear();
-        w.stack.push((d2, true));
-        while let Some((y, full)) = w.stack.pop() {
-            let yu = y as usize;
-            let seen = w.sig[yu] == gen || w.full[yu] == gen;
-            if full {
-                if w.full[yu] == gen {
-                    continue;
-                }
-                w.full[yu] = gen;
-            } else {
-                if seen {
-                    continue;
-                }
-                w.sig[yu] = gen;
-            }
-            let cs = p2.decl_consts(y);
-            if y != d2 && !seen {
-                reads.push(Trace::read(cs.start, Part::Sig));
-            }
-            if full {
-                for c in cs {
-                    reads.push(Trace::read(c, Part::Value));
-                    reads.push(Trace::read(c, Part::Hints));
-                }
-            }
-            let (names, set): (&[&[u32]], u32) = if full {
-                (&[n2.sig.get(y), n2.val.get(y)], k2.implied[yu])
-            } else {
-                (&[n2.sig.get(y)], k2.implied_sig[yu])
-            };
-            for l in names {
-                for &z in *l {
-                    // the key exists: every name is declared, before y
-                    if z != y && (z as usize) < n {
-                        w.stack
-                            .push((z, !statickey::sig_only(n2.kinds[z as usize])));
-                    }
-                }
-            }
-            for (i, &e) in k2.implied_decl.iter().enumerate() {
-                if set >> i & 1 != 0 && e != y && (e as usize) < n {
-                    w.stack
-                        .push((e, !statickey::sig_only(n2.kinds[e as usize])));
-                }
-            }
-        }
-        reads.sort_unstable();
-        reads.dedup();
-        reads
     }
 
     /// Declaration `d` of S carried to `d2`: its trace in K', or why not
@@ -716,7 +607,7 @@ impl Cx<'_> {
         }
         // condition 5, listed reads: a value read is a read of the sig too
         let mut changed: Option<Part> = None;
-        let mut reads: Vec<u64> = Vec::with_capacity(t.reads.len() + members.len());
+        let mut reads: Vec<u64> = Vec::with_capacity(t.reads.len());
         for &x in &t.reads {
             let c = (x >> 2) as u32;
             let a = &p.consts[c as usize];
@@ -748,17 +639,14 @@ impl Cx<'_> {
         if let Some(part) = changed {
             return Err(Reason::ReadChanged(part));
         }
-        // condition 5, the closure's sigs
+        // condition 5, the closure's sigs (not written into K': the reader
+        // of a sample derives the closure, [`Allow`])
         for &y in members.iter() {
             match self.sig2[y as usize] {
                 NONE => return Err(Reason::NamedMissing),
                 SIG_CHANGED => return Err(Reason::NamedChanged),
                 y2 if y2 >= d2 => return Err(Reason::NamedMissing),
-                y2 => {
-                    if self.materialize {
-                        reads.push(Trace::read(p2.decl_consts(y2).start, Part::Sig));
-                    }
-                }
+                _ => {}
             }
         }
         // sorted as a reader gives them back
@@ -773,3 +661,4 @@ impl Cx<'_> {
         })
     }
 }
+

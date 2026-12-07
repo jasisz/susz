@@ -15,7 +15,8 @@
 
 use crate::kompot::{name, Component};
 use crate::parts::{
-    self, Named, Parts, LIT_NAT_SIG, LIT_NAT_VAL, LIT_STR_SIG, LIT_STR_VAL, UNDECLARED,
+    self, by_levels_in, same_segment_of, Named, Parts, Slots, LIT_NAT_SIG, LIT_NAT_VAL, LIT_STR_SIG,
+    LIT_STR_VAL, UNDECLARED,
 };
 use sha2::{Digest, Sha256};
 
@@ -230,9 +231,112 @@ pub struct Keys {
 }
 
 /// Every declaration's keys in a file, from its parts and the names of its
-/// records. Each key needs those of the declarations before it: one pass
-/// in file order.
+/// records. Each key needs the keys of the declarations it names, all
+/// before it: [`keys_threads`] with one thread, one pass in file order.
 pub fn keys(p: &Parts, n: &Named) -> Keys {
+    keys_threads(p, n, 1)
+}
+
+/// [`keys`] on `threads` threads: each declaration's implied names first
+/// (its own records only), then the keys by height ([`by_levels`]): a
+/// declaration's height is one more than the highest of the declarations
+/// before it in its segment whose keys its key hashes (the names of its
+/// records, its implied names' declarations), so the keys of one height of
+/// a segment are independent and hashed in parallel. A key is a function of the
+/// declarations it hashes, whatever the order they are hashed in.
+pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
+    keys_in(p, n, threads, parts::SEGMENT)
+}
+
+/// [`keys_threads`] with segments of `segment` declarations (tests: the
+/// keys are the same whatever the segments).
+#[doc(hidden)]
+pub fn keys_in(p: &Parts, n: &Named, threads: usize, segment: usize) -> Keys {
+    let nd = p.decls();
+    let Implied {
+        implied,
+        implied_sig,
+        implied_decl,
+    } = implied(p, n, threads);
+    let sets: Vec<(u32, u32)> = implied
+        .iter()
+        .zip(&implied_sig)
+        .map(|(&a, &b)| (a, b))
+        .collect();
+    // heights in a segment ([`by_levels`]): what a key reads is declared
+    // before it, so one pass
+    let mut height = vec![0u32; nd];
+    for d in 0..nd {
+        let (full, sig) = sets[d];
+        let mut h = 0;
+        let d32 = d as u32;
+        let mut dep = |x: u32| {
+            if x < d32 && same_segment_of(segment, x as usize, d) {
+                h = h.max(height[x as usize] + 1);
+            }
+        };
+        for &x in n.sig.get(d32).iter().chain(n.val.get(d32)) {
+            dep(x);
+        }
+        for (i, &e) in implied_decl.iter().enumerate() {
+            if (full | sig) >> i & 1 != 0 {
+                dep(e);
+            }
+        }
+        height[d] = h;
+    }
+    let key = Slots::new(nd, None);
+    let sig_key = Slots::new(nd, None);
+    {
+        // reads the keys of the declarations before, each of a lower
+        // height
+        let view = Done {
+            key: &key,
+            sig_key: &sig_key,
+            kinds: &n.kinds,
+            implied_decl: &implied_decl,
+        };
+        let (sets, view, tag) = (&sets, &view, &tag());
+        by_levels_in(segment, threads, &height, Vec::new, |deps, d| {
+            let (full_set, sig_set) = sets[d];
+            let d = d as u32;
+            let (sig, val) = (n.sig.get(d), n.val.get(d));
+            let full = one(p, view, tag, d, true, &[sig, val], full_set, deps);
+            let sk = if sig_only(n.kinds[d as usize]) {
+                one(p, view, tag, d, false, &[sig], sig_set, deps)
+            } else {
+                None
+            };
+            // SAFETY: declaration d's slots, written by its job alone
+            unsafe {
+                key.set(d as usize, full);
+                sig_key.set(d as usize, sk);
+            }
+        });
+    }
+    Keys {
+        key: key.into_vec(),
+        sig_key: sig_key.into_vec(),
+        implied,
+        implied_sig,
+        implied_decl,
+    }
+}
+
+/// Every declaration's implied names ([`IMPLIED`] by bit), of its records
+/// and of the records of its sig names only, and the declaration that
+/// declares each implied name: the part of [`Keys`] that is not hashed,
+/// all a Merkle closure needs (section 7.1).
+#[derive(Debug, Clone, Default)]
+pub struct Implied {
+    pub implied: Vec<u32>,
+    pub implied_sig: Vec<u32>,
+    pub implied_decl: Vec<u32>,
+}
+
+/// [`Implied`] of a file, each declaration's from its own records, on
+/// `threads` threads.
+pub fn implied(p: &Parts, n: &Named, threads: usize) -> Implied {
     let nd = p.decls();
     let decl_of = |nm: &[Component]| {
         p.lookup(&parts::name_hash(nm))
@@ -254,16 +358,10 @@ pub fn keys(p: &Parts, n: &Named) -> Keys {
     let nat_decs = decls_of(&nat(NAT_DECISIONS));
     let nat_ctors = decls_of(&nat(NAT_CTORS));
     let str_ctors = decls_of(&STR_CTORS.iter().map(|n| name(n)).collect::<Vec<_>>());
-    let tag = tag();
-    let mut k = Keys {
-        key: Vec::with_capacity(nd),
-        sig_key: Vec::with_capacity(nd),
-        implied: Vec::with_capacity(nd),
-        implied_sig: Vec::with_capacity(nd),
-        implied_decl,
-    };
-    let mut deps: Vec<Key> = Vec::new();
-    for d in 0..nd as u32 {
+    // per declaration: its implied names, value included and of the sig
+    // names' records only
+    let sets: Vec<(u32, u32)> = parts::par_map(threads, nd, |d| {
+        let d = d as u32;
         let kind = n.kinds[d as usize];
         let lits = n.lits[d as usize];
         let (sig, val) = (n.sig.get(d), n.val.get(d));
@@ -282,29 +380,40 @@ pub fn keys(p: &Parts, n: &Named) -> Keys {
             nat_ctor: ns.nat_ctor || nv.nat_ctor,
             str_ctor: ns.str_ctor || nv.str_ctor,
         };
-        let full_set = implied_set(lits, both, kind, true);
-        let sig_set = implied_set(lits, ns, kind, false);
-        k.implied.push(full_set);
-        k.implied_sig.push(sig_set);
-        let full = one(p, n, &k, &tag, d, true, &[sig, val], full_set, &mut deps);
-        let sk = if sig_only(kind) {
-            one(p, n, &k, &tag, d, false, &[sig], sig_set, &mut deps)
-        } else {
-            None
-        };
-        k.key.push(full);
-        k.sig_key.push(sk);
+        (
+            implied_set(lits, both, kind, true),
+            implied_set(lits, ns, kind, false),
+        )
+    });
+    Implied {
+        implied: sets.iter().map(|s| s.0).collect(),
+        implied_sig: sets.iter().map(|s| s.1).collect(),
+        implied_decl,
     }
-    k
 }
 
-/// The key of a declaration a key names: an opaque's sig key, another's
-/// key.
-fn named_key(k: &Keys, x: u32, kinds: &[u8]) -> Option<Key> {
-    if sig_only(kinds[x as usize]) {
-        k.sig_key[x as usize]
-    } else {
-        k.key[x as usize]
+/// The keys of the declarations hashed so far, for [`one`].
+struct Done<'a> {
+    key: &'a Slots<Option<Key>>,
+    sig_key: &'a Slots<Option<Key>>,
+    kinds: &'a [u8],
+    implied_decl: &'a [u32],
+}
+
+impl Done<'_> {
+    /// The key of a declaration a key names: an opaque's sig key,
+    /// another's key. Only of a declaration before, of a lower height if
+    /// in the same segment.
+    fn named_key(&self, x: u32) -> Option<Key> {
+        // SAFETY: x is before, of a lower height if in the same segment:
+        // its slots were written before ([`by_levels`])
+        unsafe {
+            if sig_only(self.kinds[x as usize]) {
+                self.sig_key.get(x as usize)
+            } else {
+                self.key.get(x as usize)
+            }
+        }
     }
 }
 
@@ -316,8 +425,7 @@ fn named_key(k: &Keys, x: u32, kinds: &[u8]) -> Option<Key> {
 #[allow(clippy::too_many_arguments)]
 fn one(
     p: &Parts,
-    n: &Named,
-    k: &Keys,
+    k: &Done<'_>,
     tag: &Key,
     d: u32,
     full: bool,
@@ -335,7 +443,7 @@ fn one(
             if x > d {
                 return None;
             }
-            deps.push(named_key(k, x, &n.kinds)?);
+            deps.push(k.named_key(x)?);
         }
     }
     let mut h = Sha256::new();
@@ -369,7 +477,7 @@ fn one(
             h.update([0u8]);
         } else if e < d {
             h.update([1u8]);
-            h.update(named_key(k, e, &n.kinds)?);
+            h.update(k.named_key(e)?);
         } else if e == d {
             // declared by D itself (the Nat block names Nat.zero): its
             // own parts cover it

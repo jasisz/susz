@@ -15,7 +15,7 @@ const USAGE: &str = "usage:
   susz digest FILE [--each] [--kernel]
   susz digest A B [--kernel]
   susz kompot show FILE.kompot [FILE.susz] [--top N] [--sha256]
-  susz kompot carry S.susz K.kompot S2.susz K2.kompot [--threads N] [--no-closure] [--static-only]
+  susz kompot carry S.susz K.kompot S2.susz K2.kompot [--threads N] [--static-only]
   susz kompot parts FILE.susz [--threads N]
 
 pack uses all cores unless --threads N is given; the output is the same.
@@ -66,10 +66,10 @@ to another Susz file, 2 declined, unreadable or I/O.
 kompot carry writes K2, the Kompot file of S2 carried from K, the Kompot
 file of S (docs/kompot.md section 7): outcome 5 for the declarations
 whose own content and everything they read are unchanged, 6 for the
-others; a carried trace gets its signature closure (section 6.1) as sig
-reads, a declaration carried by its static key its Merkle closure, which
---no-closure leaves out (for measuring only); --static-only carries by the
-static key alone (for testing). It reads S and S2 in full, with every
+others; a carried trace keeps its listed reads (its closure is derived by
+the check that samples it), a declaration carried by its static key gets
+an untraced record; --static-only carries by the static key alone (for
+testing). It reads S and S2 in full, with every
 structural check, and prints how many declarations carried and why the
 others did not. S and S2 are pinned before they are read and checked
 again before K2 is written: if either changed meanwhile, nothing is
@@ -892,14 +892,12 @@ fn kompot_parts(args: &[String]) {
 fn kompot_carry(args: &[String]) {
     use susz::carry::{self, Reason};
     use susz::kompot::{Kompot, Pin};
-    // --no-closure: K' without the materialized closure (measuring only;
-    // a kernel's trap needs it); --static-only: the static key alone, the
-    // traces not used (testing the key and its trap)
-    let materialize = !args.iter().any(|a| a == "--no-closure");
+    // --static-only: the static key alone, the traces not used (testing
+    // the key and its trap)
     let traces = !args.iter().any(|a| a == "--static-only");
     let args: Vec<String> = args
         .iter()
-        .filter(|a| *a != "--no-closure" && *a != "--static-only")
+        .filter(|a| *a != "--static-only")
         .cloned()
         .collect();
     let (threads, files) = threads_arg(&args);
@@ -929,7 +927,6 @@ fn kompot_carry(args: &[String]) {
     let (sb, sb2) = (map_pinned(&ps), map_pinned(&ps2));
     let opts = carry::Options {
         threads,
-        materialize,
         traces,
         hashes: Some((ps.sha256, ps2.sha256)),
     };
@@ -990,17 +987,10 @@ fn kompot_carry(args: &[String]) {
         );
     }
     println!(
-        "{k2}: {} bytes ({} bytes K); carried traces: {} listed reads, {} closure sig reads; carried by the key: {} closure reads{}",
+        "{k2}: {} bytes ({} bytes K); carried traces: {} listed reads",
         obytes.len(),
         kbytes.len(),
         sum.listed_reads,
-        sum.closure_reads,
-        sum.key_reads,
-        if materialize {
-            ""
-        } else {
-            " (not written: --no-closure)"
-        }
     );
     println!(
         "time: sha256 {:.2} s, parts {:.2} s, names {:.2} s, keys {:.2} s, rest {:.2} s",

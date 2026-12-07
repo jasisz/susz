@@ -20,6 +20,7 @@
 //!
 //! The format is specified in `docs/spec.md`.
 
+pub mod allow;
 pub mod asm;
 pub mod axioms;
 pub mod canon;

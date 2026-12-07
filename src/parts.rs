@@ -10,17 +10,19 @@
 //!   others.
 //!
 //! The hashes are the exact digest's node hashes but for Nat literals,
-//! hashed by their little-endian digits ([`Enc::for_parts`]): the same
-//! equality without converting CFSG's huge literals to decimal.
+//! hashed by their little-endian digits (the same equality without
+//! converting CFSG's huge literals to decimal), and for binder names, left
+//! out because no kernel reads them ([`Enc::for_parts`]).
 //!
-//! MAIN is read in one thread (each expression's hash needs the ones it
-//! refers to); proof blocks, most of a big file, are hashed in parallel.
+//! MAIN is read in one thread (its records are checked in order); its
+//! expressions are hashed after, in parallel by depth (each expression's
+//! hash needs the ones it refers to), then the declarations and the proof
+//! blocks, in parallel too. No hash depends on the number of threads.
 
-use crate::digest::{
-    self, g, list, susz_decl, susz_expr, susz_head, DeclV, Enc, Hints, Node, Paged,
-};
+use crate::digest::{self, list, susz_decl, susz_expr, susz_head, DeclV, Enc, Hints, Node, Nodes};
 use crate::format;
 use crate::read::{self, Block, Component, Event, Expr, File, Ref};
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One constant's parts. A zero `value` or `hints` is empty.
@@ -181,116 +183,445 @@ pub(crate) fn par_each<T: Send, S>(
     }
 }
 
+/// `f(i)` for every `i < n`, in order, computed on `threads` threads by
+/// chunks taken as each thread finishes one.
+pub(crate) fn par_map<T: Copy + Default + Send>(
+    threads: usize,
+    n: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    const CHUNK: usize = 4096;
+    let mut out = vec![T::default(); n];
+    let threads = threads.clamp(1, n.div_ceil(CHUNK).max(1));
+    if threads == 1 {
+        out.iter_mut().enumerate().for_each(|(i, x)| *x = f(i));
+        return out;
+    }
+    let chunks = std::sync::Mutex::new(out.chunks_mut(CHUNK).enumerate());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let Some((k, c)) = chunks.lock().unwrap().next() else {
+                    return;
+                };
+                for (j, x) in c.iter_mut().enumerate() {
+                    *x = f(k * CHUNK + j);
+                }
+            });
+        }
+    });
+    drop(chunks);
+    out
+}
+
+/// Sorts `v` on `threads` threads: chunks sorted in parallel, then merged
+/// pairwise, the pairs of a round in parallel. The order is the one
+/// `sort_unstable` gives for distinct items (all of them, here).
+pub(crate) fn par_sort<T: Ord + Copy + Send + Sync>(threads: usize, v: &mut Vec<T>) {
+    let n = v.len();
+    if threads <= 1 || n < 1 << 16 {
+        v.sort_unstable();
+        return;
+    }
+    let len = n.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for c in v.chunks_mut(len) {
+            sc.spawn(move || c.sort_unstable());
+        }
+    });
+    let mut src = std::mem::take(v);
+    let mut dst = src.clone();
+    let mut run = len;
+    while run < n {
+        std::thread::scope(|sc| {
+            for (s, d) in src.chunks(2 * run).zip(dst.chunks_mut(2 * run)) {
+                sc.spawn(move || {
+                    let (a, b) = s.split_at(run.min(s.len()));
+                    let (mut i, mut j) = (0, 0);
+                    for x in d.iter_mut() {
+                        if j == b.len() || (i < a.len() && a[i] <= b[j]) {
+                            *x = a[i];
+                            i += 1;
+                        } else {
+                            *x = b[j];
+                            j += 1;
+                        }
+                    }
+                });
+            }
+        });
+        std::mem::swap(&mut src, &mut dst);
+        run *= 2;
+    }
+    *v = src;
+}
+
+/// A table filled by several threads at once, each slot written by one
+/// thread and read by others only after a synchronization point that
+/// follows the write (a barrier, or the end of a scope): what
+/// [`by_levels`] guarantees for the slots of its items.
+pub(crate) struct Slots<T>(Vec<UnsafeCell<T>>);
+
+// SAFETY: every access goes through `get`/`set`, whose callers promise
+// that no slot is written while another thread reads or writes it.
+unsafe impl<T: Send> Sync for Slots<T> {}
+
+impl<T: Copy> Slots<T> {
+    pub(crate) fn new(n: usize, x: T) -> Slots<T> {
+        Slots((0..n).map(|_| UnsafeCell::new(x)).collect())
+    }
+    /// # Safety
+    /// No other thread writes slot `i` meanwhile.
+    #[inline]
+    pub(crate) unsafe fn get(&self, i: usize) -> T {
+        *self.0[i].get()
+    }
+    /// # Safety
+    /// No other thread reads or writes slot `i` meanwhile.
+    #[inline]
+    pub(crate) unsafe fn set(&self, i: usize, x: T) {
+        *self.0[i].get() = x
+    }
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        self.0.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
+
+/// The hashes [`by_levels`] wrote so far, for the job of an item that
+/// reads only those of its dependencies.
+struct Done<'s>(&'s Slots<Node>);
+
+impl digest::Nodes for Done<'_> {
+    fn node(&self, id: u32) -> Node {
+        // SAFETY: a dependency's slot, written before (by_levels)
+        unsafe { self.0.get(id as usize) }
+    }
+}
+
+/// Items of [`by_levels`] are taken in segments of this many, in order.
+pub(crate) const SEGMENT: usize = 1 << 18;
+
+/// Whether items `i` and `j` of [`by_levels`] are in the same segment
+/// of [`SEGMENT`] items.
+#[inline]
+pub(crate) fn same_segment(i: usize, j: usize) -> bool {
+    same_segment_of(SEGMENT, i, j)
+}
+
+/// Whether items `i` and `j` are in the same segment of `segment` items.
+#[inline]
+pub(crate) fn same_segment_of(segment: usize, i: usize, j: usize) -> bool {
+    i / segment == j / segment
+}
+
+/// Runs `job(state, i)` once for every item `i < level.len()`, where item
+/// `i` may read what the jobs of the items it depends on wrote, every one
+/// of them of a lower index, and of a lower level if in the same segment
+/// ([`same_segment`]): a level is a number above the levels of an item's
+/// dependencies in its segment (an expression's depth in it, a
+/// declaration's height over the ones it names).
+///
+/// With one thread, in index order. Otherwise segment by segment, and in a
+/// segment level by level: the items of a level are independent, so a
+/// level of many items is shared out among the threads by chunks, and a
+/// barrier closes it before the next level starts. A run of levels too
+/// small to be worth a barrier each is done by one thread in order while
+/// the others wait at the barrier after it. Each item's dependencies are
+/// finished, by this thread or before a barrier, before its job starts:
+/// what a job computes from them does not depend on the number of threads.
+///
+/// Segments keep what a level reads near what it writes: an item's
+/// dependencies are mostly a little before it, and a level across the
+/// whole of a big file would read them from all over its tables, out of
+/// every cache. In a segment, the items one level reads were mostly
+/// written a moment ago.
+///
+/// A panic in a job does not leave the other threads waiting: every
+/// thread stops taking jobs and still passes every barrier, and the panic
+/// is raised again once all have stopped.
+pub(crate) fn by_levels<S>(
+    threads: usize,
+    level: &[u32],
+    init: impl Fn() -> S + Sync,
+    job: impl Fn(&mut S, usize) + Sync,
+) {
+    by_levels_in(SEGMENT, threads, level, init, job)
+}
+
+/// [`by_levels`] with segments of `segment` items (tests take small ones,
+/// to cross segments on small inputs).
+pub(crate) fn by_levels_in<S>(
+    segment: usize,
+    threads: usize,
+    level: &[u32],
+    init: impl Fn() -> S + Sync,
+    job: impl Fn(&mut S, usize) + Sync,
+) {
+    let n = level.len();
+    // a level with fewer items than this is not shared out
+    let par_min: usize = 2048.min(segment / 4).max(1);
+    const CHUNK: usize = 128;
+    if threads <= 1 || n < par_min {
+        let mut st = init();
+        for i in 0..n {
+            job(&mut st, i);
+        }
+        return;
+    }
+    // per segment, its items by level (a counting sort: by index within a
+    // level); steps: (lo, hi, shared) over `order`, consecutive small
+    // levels merged
+    let mut order = vec![0u32; n];
+    let mut steps: Vec<(usize, usize, bool)> = Vec::new();
+    let mut start: Vec<usize> = Vec::new();
+    for s0 in (0..n).step_by(segment) {
+        let seg = &level[s0..(s0 + segment).min(n)];
+        let top = seg.iter().copied().max().unwrap_or(0) as usize;
+        start.clear();
+        start.resize(top + 2, s0);
+        for &l in seg {
+            start[l as usize + 1] += 1;
+        }
+        for l in 0..=top {
+            start[l + 1] += start[l] - s0;
+        }
+        let mut at = start.clone();
+        for (i, &l) in seg.iter().enumerate() {
+            order[at[l as usize]] = (s0 + i) as u32;
+            at[l as usize] += 1;
+        }
+        for l in 0..=top {
+            let (lo, hi) = (start[l], start[l + 1]);
+            if hi == lo {
+                continue;
+            }
+            let shared = hi - lo >= par_min;
+            match steps.last_mut() {
+                Some(s) if !shared && !s.2 => s.1 = hi,
+                _ => steps.push((lo, hi, shared)),
+            }
+        }
+    }
+    drop(start);
+    let threads = threads.min(n.div_ceil(CHUNK));
+    let next: Vec<AtomicUsize> = steps.iter().map(|s| AtomicUsize::new(s.0)).collect();
+    let barrier = std::sync::Barrier::new(threads);
+    // the first panic of a job; once set, no thread takes another job
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let panic: std::sync::Mutex<Option<Box<dyn std::any::Any + Send>>> = std::sync::Mutex::new(None);
+    let (order, steps, next, barrier, init, job, failed, panic) =
+        (&order, &steps, &next, &barrier, &init, &job, &failed, &panic);
+    std::thread::scope(|sc| {
+        for w in 0..threads {
+            sc.spawn(move || {
+                let mut st = None;
+                for (s, &(lo, hi, shared)) in steps.iter().enumerate() {
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let st = st.get_or_insert_with(init);
+                        if shared {
+                            loop {
+                                let a = next[s].fetch_add(CHUNK, Ordering::Relaxed);
+                                if a >= hi || failed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                for &i in &order[a..(a + CHUNK).min(hi)] {
+                                    job(st, i as usize);
+                                }
+                            }
+                        } else if w == 0 && !failed.load(Ordering::Relaxed) {
+                            for &i in &order[lo..hi] {
+                                job(st, i as usize);
+                            }
+                        }
+                    }));
+                    if let Err(e) = r {
+                        failed.store(true, Ordering::Relaxed);
+                        panic.lock().unwrap_or_else(|p| p.into_inner()).get_or_insert(e);
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+    });
+    let first = panic.lock().unwrap_or_else(|p| p.into_inner()).take();
+    if let Some(e) = first {
+        std::panic::resume_unwind(e);
+    }
+}
+
 /// The parts of every constant of a Susz file, reading it with every
 /// check of the reader ([`crate::verify`]): MAIN, every proof block with
 /// rule P, the trailer's counts, PROOFS' fill. The failure reported is the
 /// one `verify` reports, whatever the number of threads.
+///
+/// MAIN is read once, in one thread (its records are checked in order);
+/// the read keeps what the hashes need, and hashes nothing. A name's hash
+/// needs its prefix's and an expression's its children's, so names and
+/// expressions are hashed after the read, by depth ([`by_levels`]): those
+/// of one depth in parallel, an expression read again from its record's
+/// offset; levels (few) in order between the two. Then the declarations'
+/// sigs (independent of each other) in parallel, then the proof blocks. A
+/// hash is a function of what it hashes alone: the order it is computed
+/// in changes nothing.
 pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
     let f = File::open(bytes)?;
     let mut m = f.main();
-    let mut enc = Enc::for_parts();
-    let mut nm: Paged<Node> = Paged::new();
-    let mut ex: Paged<Node> = Paged::new();
-    let mut lv: Paged<Node> = Paged::new();
-    let _ = nm.set(0, enc.anon());
-    let _ = lv.set(0, enc.zero());
-    let mut out = Parts {
-        flavour: flavour(&f),
-        decl_start: vec![0],
-        ..Parts::default()
-    };
+    // per name: its prefix and last component, and its depth in its
+    // segment (as an expression's, below); the anonymous name first
+    let mut names: Vec<(u32, Component<'_>)> = vec![(0, Component::Num(0))];
+    let mut name_depth: Vec<u32> = vec![0];
+    let mut levels: Vec<read::Level> = vec![read::Level::Param(0)];
+    // per MAIN expression: its record's offset and its depth in its
+    // segment (one more than its deepest child in the segment, 0 for an
+    // expression with none, [`by_levels`])
+    let mut off: Vec<u64> = Vec::new();
+    let mut depth: Vec<u32> = Vec::new();
+    let mut decls: Vec<read::Decl<'_>> = Vec::new();
+    let mut decl_start: Vec<u32> = vec![0];
     // (constant, block) of each theorem whose value is in a proof block
     let mut jobs: Vec<(u32, read::BlockRef)> = Vec::new();
-    for ev in m.by_ref() {
+    loop {
+        let at = m.position();
+        let Some(ev) = m.next() else { break };
         match ev? {
             Event::Name { id, prefix, part } => {
-                let p = g(&nm, prefix);
-                let h = match part {
-                    Component::Str(s) => enc.name_str(&p, s.as_bytes()),
-                    Component::Num(k) => enc.name_num(&p, k),
-                };
-                let _ = nm.set(id as u64, h);
+                debug_assert_eq!(id as usize, names.len());
+                names.push((prefix, part));
+                name_depth.push(if same_segment(prefix as usize, id as usize) {
+                    name_depth[prefix as usize] + 1
+                } else {
+                    0
+                });
             }
             Event::Level { id, level } => {
-                let h = match level {
-                    read::Level::Succ(a) => enc.succ(&g(&lv, a)),
-                    read::Level::Max(a, b) => enc.max(false, &g(&lv, a), &g(&lv, b)),
-                    read::Level::IMax(a, b) => enc.max(true, &g(&lv, a), &g(&lv, b)),
-                    read::Level::Param(n) => enc.param(&g(&nm, n)),
-                };
-                let _ = lv.set(id as u64, h);
+                debug_assert_eq!(id as usize, levels.len());
+                levels.push(level);
             }
             Event::Expr { id, expr } => {
-                let h = susz_expr(&mut enc, &expr, &nm, &lv, &ex, &[]);
-                let _ = ex.set(id as u64, h);
+                debug_assert_eq!(id as usize, off.len());
+                off.push(at);
+                let d = |x: &Ref| match x {
+                    Ref::Main(i) if same_segment(*i as usize, id as usize) => {
+                        depth[*i as usize] + 1
+                    }
+                    Ref::Main(_) => 0,
+                    Ref::Block(_) => unreachable!("MAIN refers to MAIN"),
+                };
+                let x = match &expr {
+                    Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                        d(a).max(d(b))
+                    }
+                    Expr::Let(_, a, b, c) => d(a).max(d(b)).max(d(c)),
+                    Expr::Proj(_, _, x) => d(x),
+                    _ => 0,
+                };
+                depth.push(x);
             }
             Event::Frontier { .. } => {}
             Event::Decl { decl, .. } => {
-                let c0 = out.consts.len() as u32;
-                match &decl {
-                    read::Decl::ThmBlock { head, block, all } => {
-                        let d = DeclV::Thm {
-                            head: susz_head(&nm, &ex, head),
-                            value: [0; 16],
-                            all: list(&nm, all),
-                        };
-                        out.consts.push(ConstParts {
-                            name: g(&nm, head.name),
-                            sig: enc.sig(&d),
-                            value: [0; 16],
-                            hints: [0; 16],
-                        });
+                let c0 = *decl_start.last().unwrap();
+                let n = match &decl {
+                    read::Decl::ThmBlock { block, .. } => {
                         jobs.push((c0, *block));
+                        1
                     }
-                    d => {
-                        let v = susz_decl(&nm, &ex, d, |v| g(&ex, v));
-                        let sig = enc.sig(&v);
-                        match &v {
-                            DeclV::Inductive { types, ctors, recs } => {
-                                let names = types
-                                    .iter()
-                                    .map(|t| &t.head)
-                                    .chain(ctors.iter().map(|c| &c.head))
-                                    .chain(recs.iter().map(|r| &r.head));
-                                for h in names {
-                                    out.consts.push(ConstParts {
-                                        name: h.name,
-                                        sig,
-                                        ..ConstParts::default()
-                                    });
-                                }
-                            }
-                            DeclV::Def {
-                                head, value, hints, ..
-                            } => out.consts.push(ConstParts {
-                                name: head.name,
-                                sig,
-                                value: *value,
-                                hints: hints_node(hints),
-                            }),
-                            DeclV::Thm { head, value, .. } | DeclV::Opaque { head, value, .. } => {
-                                out.consts.push(ConstParts {
-                                    name: head.name,
-                                    sig,
-                                    value: *value,
-                                    hints: [0; 16],
-                                })
-                            }
-                            DeclV::Axiom { head, .. } | DeclV::Quot { head, .. } => {
-                                out.consts.push(ConstParts {
-                                    name: head.name,
-                                    sig,
-                                    ..ConstParts::default()
-                                })
-                            }
-                        }
+                    read::Decl::Inductive(ind) => {
+                        (ind.types.len() + ind.ctors.len() + ind.recs.len()) as u32
                     }
-                }
-                out.decl_start.push(out.consts.len() as u32);
+                    _ => 1,
+                };
+                decl_start.push(c0 + n);
+                decls.push(decl);
             }
         }
     }
     let st = m.state();
+    // names by depth (a name's hash needs its prefix's)
+    let nm: Vec<Node> = {
+        let slots = Slots::new(names.len(), [0u8; 16]);
+        {
+            let (names, slots) = (&names, &slots);
+            by_levels(threads, &name_depth, Enc::for_parts, |enc, i| {
+                let h = if i == 0 {
+                    enc.anon()
+                } else {
+                    let (prefix, part) = names[i];
+                    let p = Done(slots).node(prefix);
+                    match part {
+                        Component::Str(s) => enc.name_str(&p, s.as_bytes()),
+                        Component::Num(k) => enc.name_num(&p, k),
+                    }
+                };
+                // SAFETY: item i's slot, written by its job alone
+                unsafe { slots.set(i, h) }
+            });
+        }
+        drop((names, name_depth));
+        slots.into_vec()
+    };
+    let nm = &nm[..];
+    // levels, the few there are, in order
+    let mut enc = Enc::for_parts();
+    let mut lv: Vec<Node> = Vec::with_capacity(levels.len());
+    for (i, l) in levels.iter().enumerate() {
+        let h = match *l {
+            _ if i == 0 => enc.zero(),
+            read::Level::Succ(a) => enc.succ(&lv[a as usize]),
+            read::Level::Max(a, b) => enc.max(false, &lv[a as usize], &lv[b as usize]),
+            read::Level::IMax(a, b) => enc.max(true, &lv[a as usize], &lv[b as usize]),
+            read::Level::Param(n) => enc.param(&nm[n as usize]),
+        };
+        lv.push(h);
+    }
+    drop(levels);
+    let lv = &lv[..];
+    // MAIN's expressions, by depth
+    let ex: Vec<Node> = {
+        let slots = Slots::new(off.len(), [0u8; 16]);
+        {
+            let (off, slots) = (&off, &slots);
+            by_levels(threads, &depth, Enc::for_parts, |enc, i| {
+                let e = read::main_expr_at(bytes, off[i], i as u32);
+                let h = susz_expr(enc, &e, nm, lv, &Done(slots), &[]);
+                // SAFETY: item i's slot, written by its job alone
+                unsafe { slots.set(i, h) }
+            });
+        }
+        drop((off, depth));
+        slots.into_vec()
+    };
+    let ex = &ex[..];
+    // the declarations' constants, by chunks of declarations
+    let consts = Slots::new(*decl_start.last().unwrap() as usize, ConstParts::default());
+    {
+        const CHUNK: usize = 1024;
+        let (decls, decl_start, consts) = (&decls, &decl_start, &consts);
+        par_each(
+            threads,
+            decls.len().div_ceil(CHUNK),
+            Enc::for_parts,
+            |enc, k, _: &mut Vec<()>| {
+                for d in k * CHUNK..((k + 1) * CHUNK).min(decls.len()) {
+                    let mut c = decl_start[d] as usize;
+                    let mut put = |x: ConstParts| {
+                        // SAFETY: declaration d's constants, written by
+                        // this job alone, read after the scope
+                        unsafe { consts.set(c, x) };
+                        c += 1;
+                    };
+                    decl_consts(enc, nm, ex, &decls[d], &mut put);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    drop(decls);
+    let mut out = Parts {
+        consts: consts.into_vec(),
+        decl_start,
+        flavour: flavour(&f),
+        ..Parts::default()
+    };
     let values = par_each(
         threads,
         jobs.len(),
@@ -300,7 +631,7 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
             local.clear();
             for r in Block::new(bytes, st, b) {
                 let (_, e) = r?;
-                let x = susz_expr(enc, &e, &nm, &lv, &ex, local);
+                let x = susz_expr(enc, &e, nm, lv, ex, local);
                 local.push(x);
             }
             res.push((c, *local.last().expect("a block holds an expression")));
@@ -317,8 +648,76 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
         .enumerate()
         .map(|(c, p)| (p.name, c as u32))
         .collect();
-    out.by_name.sort_unstable();
+    par_sort(threads, &mut out.by_name);
     Ok(out)
+}
+
+/// The constants of one declaration, in record order, to `put`: its sig
+/// (a block's for each member), value and hints. A theorem whose value is
+/// in a proof block gets its value later.
+fn decl_consts(
+    enc: &mut Enc,
+    nm: &[Node],
+    ex: &[Node],
+    decl: &read::Decl<'_>,
+    put: &mut impl FnMut(ConstParts),
+) {
+    match decl {
+        read::Decl::ThmBlock { head, all, .. } => {
+            let d = DeclV::Thm {
+                head: susz_head(nm, ex, head),
+                value: [0; 16],
+                all: list(nm, all),
+            };
+            put(ConstParts {
+                name: nm[head.name as usize],
+                sig: enc.sig(&d),
+                value: [0; 16],
+                hints: [0; 16],
+            });
+        }
+        d => {
+            let v = susz_decl(nm, ex, d, |v| ex[v as usize]);
+            let sig = enc.sig(&v);
+            match &v {
+                DeclV::Inductive { types, ctors, recs } => {
+                    let names = types
+                        .iter()
+                        .map(|t| &t.head)
+                        .chain(ctors.iter().map(|c| &c.head))
+                        .chain(recs.iter().map(|r| &r.head));
+                    for h in names {
+                        put(ConstParts {
+                            name: h.name,
+                            sig,
+                            ..ConstParts::default()
+                        });
+                    }
+                }
+                DeclV::Def {
+                    head, value, hints, ..
+                } => put(ConstParts {
+                    name: head.name,
+                    sig,
+                    value: *value,
+                    hints: hints_node(hints),
+                }),
+                DeclV::Thm { head, value, .. } | DeclV::Opaque { head, value, .. } => {
+                    put(ConstParts {
+                        name: head.name,
+                        sig,
+                        value: *value,
+                        hints: [0; 16],
+                    })
+                }
+                DeclV::Axiom { head, .. } | DeclV::Quot { head, .. } => put(ConstParts {
+                    name: head.name,
+                    sig,
+                    ..ConstParts::default()
+                }),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -518,202 +917,365 @@ pub const LIT_NAT_VAL: u8 = 4;
 /// [`Named::lits`]: a String literal in the value (or proof block).
 pub const LIT_STR_VAL: u8 = 8;
 
-/// The names of every declaration's records, for `carry`'s closure.
-/// Reads MAIN in one thread; each declaration's terms are walked in
-/// parallel (`threads`), proof blocks included.
-pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
-    const NO: u32 = u32::MAX;
-    // in `ex`'s name slot: a literal, not a name
-    const NAT: u32 = u32::MAX - 1;
-    const STR: u32 = u32::MAX - 2;
-    let f = File::open(bytes)?;
-    let mut m = f.main();
-    // per MAIN expression: its name (or NO), then up to three children
-    let mut ex: Vec<[u32; 4]> = Vec::new();
-    // per declaration: sig roots, sig name fields, value roots (MAIN ids
-    // and name ids, flat), and its proof block
-    let mut flat: Vec<u32> = Vec::new();
-    let mut ends: Vec<[u64; 3]> = Vec::new();
-    let mut blocks: Vec<Option<read::BlockRef>> = Vec::new();
-    let mut kinds: Vec<u8> = Vec::new();
-    let r = |x: &Ref| match x {
-        Ref::Main(i) => *i,
-        Ref::Block(_) => unreachable!("MAIN refers to MAIN"),
-    };
-    for ev in m.by_ref() {
-        match ev? {
-            Event::Expr { id, expr } => {
-                debug_assert_eq!(id as usize, ex.len());
-                ex.push(match &expr {
-                    Expr::Const(n, _) => [*n, NO, NO, NO],
-                    Expr::Proj(n, _, x) => [*n, r(x), NO, NO],
-                    Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
-                        [NO, r(a), r(b), NO]
-                    }
-                    Expr::Let(_, a, b, c) => [NO, r(a), r(b), r(c)],
-                    Expr::Nat(_) => [NAT, NO, NO, NO],
-                    Expr::Str(_) => [STR, NO, NO, NO],
-                    _ => [NO; 4],
-                });
+/// What a walk of terms has met already ([`Terms::walk`]).
+pub trait Seen {
+    /// Marks MAIN expression `e`; false if it was marked before.
+    fn mark(&mut self, e: u32) -> bool;
+}
+
+/// [`Seen`] by a stamp per MAIN expression: for walking every declaration.
+pub struct Stamps {
+    stamp: Vec<u32>,
+    gen: u32,
+}
+
+impl Stamps {
+    pub fn new(exprs: usize) -> Stamps {
+        Stamps { stamp: vec![0; exprs], gen: 0 }
+    }
+    fn next(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.stamp.iter_mut().for_each(|x| *x = 0);
+            self.gen = 1;
+        }
+    }
+}
+
+impl Seen for Stamps {
+    fn mark(&mut self, e: u32) -> bool {
+        let s = &mut self.stamp[e as usize];
+        if *s == self.gen {
+            return false;
+        }
+        *s = self.gen;
+        true
+    }
+}
+
+impl Seen for std::collections::HashSet<u32, BuildFx> {
+    fn mark(&mut self, e: u32) -> bool {
+        self.insert(e)
+    }
+}
+
+/// A multiplicative hash of u32 keys, for small sets of ids.
+#[derive(Default, Clone, Copy)]
+pub struct BuildFx;
+
+pub struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl std::hash::BuildHasher for BuildFx {
+    type Hasher = Fx;
+    fn build_hasher(&self) -> Fx {
+        Fx(0)
+    }
+}
+
+/// The names and literals of proof block `b`'s records: `name` gets the
+/// name id of every constant and projection, `main` every MAIN expression
+/// a record refers to. Returns [`LIT_NAT_SIG`] and [`LIT_STR_SIG`] bits.
+pub fn block_refs(
+    bytes: &[u8],
+    st: &read::State,
+    b: read::BlockRef,
+    mut name: impl FnMut(u32),
+    mut main: impl FnMut(u32),
+) -> Result<u8, read::Failure> {
+    let mut lit = 0u8;
+    for rec in Block::new(bytes, st, b).without_rule_p() {
+        let (_, e) = rec?;
+        let mut root = |x: &Ref| {
+            if let Ref::Main(i) = x {
+                main(*i)
             }
-            Event::Decl { decl, .. } => {
-                use read::Decl as D;
-                kinds.push(decl.kind());
-                let mut block = None;
-                let mut e = [0u64; 3];
-                match &decl {
-                    D::Axiom { head, .. } | D::Quot { head, .. } => {
-                        flat.push(head.ty);
-                        e[0] = flat.len() as u64;
-                        e[1] = e[0];
-                    }
-                    D::Defn { head, value, .. }
-                    | D::Thm { head, value, .. }
-                    | D::Opaque { head, value, .. } => {
-                        flat.push(head.ty);
-                        e[0] = flat.len() as u64;
-                        e[1] = e[0];
-                        flat.push(*value);
-                    }
-                    D::ThmBlock { head, block: b, .. } => {
-                        flat.push(head.ty);
-                        e[0] = flat.len() as u64;
-                        e[1] = e[0];
-                        block = Some(*b);
-                    }
-                    D::Inductive(ind) => {
-                        for t in &ind.types {
-                            flat.push(t.head.ty);
-                        }
-                        for c in &ind.ctors {
-                            flat.push(c.head.ty);
-                        }
-                        for x in &ind.recs {
-                            flat.push(x.head.ty);
-                            for rule in &x.rules {
-                                flat.push(rule.rhs);
-                            }
-                        }
-                        e[0] = flat.len() as u64;
-                        for t in &ind.types {
-                            flat.extend(t.all.iter());
-                            flat.extend(t.ctors.iter());
-                        }
-                        for c in &ind.ctors {
-                            flat.push(c.induct);
-                        }
-                        for x in &ind.recs {
-                            flat.extend(x.all.iter());
-                            for rule in &x.rules {
-                                flat.push(rule.ctor);
-                            }
-                        }
-                        e[1] = flat.len() as u64;
-                    }
-                }
-                e[2] = flat.len() as u64;
-                ends.push(e);
-                blocks.push(block);
+        };
+        match &e {
+            Expr::Const(n, _) => name(*n),
+            Expr::Proj(n, _, x) => {
+                name(*n);
+                root(x)
             }
+            Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                root(a);
+                root(b)
+            }
+            Expr::Let(_, a, b, c) => {
+                root(a);
+                root(b);
+                root(c)
+            }
+            Expr::Nat(_) => lit |= LIT_NAT_SIG,
+            Expr::Str(_) => lit |= LIT_STR_SIG,
             _ => {}
         }
     }
-    let st = m.state();
+    Ok(lit)
+}
+
+/// The declaration of S that declares `name` (a name of string
+/// components), if one does, by the reader's canonical names.
+pub fn declaring(bytes: &[u8], st: &read::State, name: &[&str]) -> Option<u32> {
+    let mut c = crate::canon::ANON;
+    for s in name {
+        c = st.canon.find(bytes, c, crate::canon::Part::Str(s.as_bytes()))?;
+    }
+    st.canon_decl.get(c as usize).copied().filter(|&d| d != UNDECLARED)
+}
+
+/// MAIN read once for the names of records ([`named`], and
+/// [`crate::allow::FileSource`]): per MAIN expression its name and
+/// children, per declaration its roots and name fields.
+pub struct Terms<'b> {
+    bytes: &'b [u8],
+    st: read::State,
+    // per MAIN expression: its name (or NO), then up to three children
+    ex: Vec<[u32; 4]>,
+    // per declaration: sig roots, sig name fields, value roots (MAIN ids
+    // and name ids, flat), and its proof block
+    flat: Vec<u32>,
+    ends: Vec<[u64; 3]>,
+    blocks: Vec<Option<read::BlockRef>>,
+    /// Per declaration, its kind byte ([`read::Decl::kind`]).
+    pub kinds: Vec<u8>,
+    /// Per declaration, its first constant; then the number of constants.
+    pub consts: Vec<u32>,
     // name id -> declaring declaration
-    let name_decl: Vec<u32> = st
-        .name_canon
-        .iter()
-        .map(|&c| st.canon_decl.get(c as usize).copied().unwrap_or(UNDECLARED))
-        .collect();
-    let nd = ends.len();
-    let nex = ex.len();
+    name_decl: Vec<u32>,
+}
+
+const NO: u32 = u32::MAX;
+// in `ex`'s name slot: a literal, not a name
+const NAT: u32 = u32::MAX - 1;
+const STR: u32 = u32::MAX - 2;
+
+impl<'b> Terms<'b> {
+    /// Reads MAIN of `bytes` (one thread), with the reader's checks.
+    pub fn read(bytes: &'b [u8]) -> Result<Terms<'b>, digest::Error> {
+        let f = File::open(bytes)?;
+        let mut m = f.main();
+        let mut ex: Vec<[u32; 4]> = Vec::new();
+        let mut flat: Vec<u32> = Vec::new();
+        let mut ends: Vec<[u64; 3]> = Vec::new();
+        let mut blocks: Vec<Option<read::BlockRef>> = Vec::new();
+        let mut kinds: Vec<u8> = Vec::new();
+        let mut consts: Vec<u32> = vec![0];
+        let r = |x: &Ref| match x {
+            Ref::Main(i) => *i,
+            Ref::Block(_) => unreachable!("MAIN refers to MAIN"),
+        };
+        for ev in m.by_ref() {
+            match ev? {
+                Event::Expr { id, expr } => {
+                    debug_assert_eq!(id as usize, ex.len());
+                    ex.push(match &expr {
+                        Expr::Const(n, _) => [*n, NO, NO, NO],
+                        Expr::Proj(n, _, x) => [*n, r(x), NO, NO],
+                        Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                            [NO, r(a), r(b), NO]
+                        }
+                        Expr::Let(_, a, b, c) => [NO, r(a), r(b), r(c)],
+                        Expr::Nat(_) => [NAT, NO, NO, NO],
+                        Expr::Str(_) => [STR, NO, NO, NO],
+                        _ => [NO; 4],
+                    });
+                }
+                Event::Decl { decl, .. } => {
+                    use read::Decl as D;
+                    kinds.push(decl.kind());
+                    let mut block = None;
+                    let mut e = [0u64; 3];
+                    let mut n = 1;
+                    match &decl {
+                        D::Axiom { head, .. } | D::Quot { head, .. } => {
+                            flat.push(head.ty);
+                            e[0] = flat.len() as u64;
+                            e[1] = e[0];
+                        }
+                        D::Defn { head, value, .. }
+                        | D::Thm { head, value, .. }
+                        | D::Opaque { head, value, .. } => {
+                            flat.push(head.ty);
+                            e[0] = flat.len() as u64;
+                            e[1] = e[0];
+                            flat.push(*value);
+                        }
+                        D::ThmBlock { head, block: b, .. } => {
+                            flat.push(head.ty);
+                            e[0] = flat.len() as u64;
+                            e[1] = e[0];
+                            block = Some(*b);
+                        }
+                        D::Inductive(ind) => {
+                            n = (ind.types.len() + ind.ctors.len() + ind.recs.len()) as u32;
+                            for t in &ind.types {
+                                flat.push(t.head.ty);
+                            }
+                            for c in &ind.ctors {
+                                flat.push(c.head.ty);
+                            }
+                            for x in &ind.recs {
+                                flat.push(x.head.ty);
+                                for rule in &x.rules {
+                                    flat.push(rule.rhs);
+                                }
+                            }
+                            e[0] = flat.len() as u64;
+                            for t in &ind.types {
+                                flat.extend(t.all.iter());
+                                flat.extend(t.ctors.iter());
+                            }
+                            for c in &ind.ctors {
+                                flat.push(c.induct);
+                            }
+                            for x in &ind.recs {
+                                flat.extend(x.all.iter());
+                                for rule in &x.rules {
+                                    flat.push(rule.ctor);
+                                }
+                            }
+                            e[1] = flat.len() as u64;
+                        }
+                    }
+                    e[2] = flat.len() as u64;
+                    ends.push(e);
+                    blocks.push(block);
+                    consts.push(consts.last().unwrap() + n);
+                }
+                _ => {}
+            }
+        }
+        let st = m.into_state();
+        let name_decl: Vec<u32> = st
+            .name_canon
+            .iter()
+            .map(|&c| st.canon_decl.get(c as usize).copied().unwrap_or(UNDECLARED))
+            .collect();
+        Ok(Terms { bytes, st, ex, flat, ends, blocks, kinds, consts, name_decl })
+    }
+
+    /// Declarations.
+    pub fn decls(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// MAIN expressions.
+    pub fn exprs(&self) -> usize {
+        self.ex.len()
+    }
+
+    /// The file's bytes.
+    pub fn bytes(&self) -> &'b [u8] {
+        self.bytes
+    }
+
+    /// What MAIN defined.
+    pub fn state(&self) -> &read::State {
+        &self.st
+    }
+
+    /// The declarations that declaration `d`'s records name, into `out`
+    /// (sorted, without duplicates, [`UNDECLARED`] for a name no
+    /// declaration declares): of its sig (`value` false: the types, and
+    /// an inductive's rules and name fields) or of its value (or proof
+    /// block). Returns the literal bits of those records
+    /// ([`LIT_NAT_SIG`], [`LIT_STR_SIG`]; shift them by 2 for the value).
+    pub fn walk(
+        &self,
+        d: u32,
+        value: bool,
+        seen: &mut impl Seen,
+        stack: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) -> Result<u8, read::Failure> {
+        let d = d as usize;
+        let begin = if d == 0 { 0 } else { self.ends[d - 1][2] } as usize;
+        let [e0, e1, e2] = self.ends[d].map(|x| x as usize);
+        let (roots, names, block) = if value {
+            (&self.flat[e1..e2], &[][..], self.blocks[d])
+        } else {
+            (&self.flat[begin..e0], &self.flat[e0..e1], None)
+        };
+        let mut lit = 0u8;
+        out.clear();
+        stack.clear();
+        stack.extend_from_slice(roots);
+        for &n in names {
+            out.push(self.name_decl[n as usize]);
+        }
+        if let Some(b) = block {
+            let nd = &self.name_decl;
+            lit |= block_refs(self.bytes, &self.st, b, |n| out.push(nd[n as usize]), |i| {
+                stack.push(i)
+            })?;
+        }
+        while let Some(e) = stack.pop() {
+            if !seen.mark(e) {
+                continue;
+            }
+            let [n, a, b, c] = self.ex[e as usize];
+            if n == NAT {
+                lit |= LIT_NAT_SIG;
+            } else if n == STR {
+                lit |= LIT_STR_SIG;
+            } else if n != NO {
+                out.push(self.name_decl[n as usize]);
+            }
+            for x in [a, b, c] {
+                if x != NO {
+                    stack.push(x);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(lit)
+    }
+}
+
+/// The names of every declaration's records, for `carry`'s closure.
+/// Reads MAIN in one thread ([`Terms::read`]); each declaration's terms
+/// are walked in parallel (`threads`, [`Terms::walk`]), proof blocks
+/// included.
+pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
+    let t = Terms::read(bytes)?;
+    let nd = t.decls();
     const CHUNK: usize = 256;
     let jobs = nd.div_ceil(CHUNK);
-    let (ex, flat, ends, blocks, name_decl) = (&ex, &flat, &ends, &blocks, &name_decl);
+    let t = &t;
     // per chunk: (chunk, sig lists, value lists, each (lengths, items),
     // literal bits)
     type Part = (usize, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u8>);
     let parts = par_each(
         threads,
         jobs,
-        || (vec![0u32; nex], 0u32, Vec::<u32>::new(), Vec::<u32>::new()),
-        |(stamp, gen, stack, out): &mut (Vec<u32>, u32, Vec<u32>, Vec<u32>),
-         k,
-         res: &mut Vec<Part>| {
+        || (Stamps::new(t.exprs()), Vec::<u32>::new(), Vec::<u32>::new()),
+        |(seen, stack, out): &mut (Stamps, Vec<u32>, Vec<u32>), k, res: &mut Vec<Part>| {
             let (mut sl, mut si, mut vl, mut vi) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mut lits = Vec::new();
             let lo = k * CHUNK;
             let hi = (lo + CHUNK).min(nd);
             for d in lo..hi {
-                let begin = if d == 0 { 0 } else { ends[d - 1][2] } as usize;
-                let [e0, e1, e2] = ends[d].map(|x| x as usize);
                 let mut lit = 0u8;
-                for (roots, names, block, lens, items, shift) in [
-                    (&flat[begin..e0], &flat[e0..e1], None, &mut sl, &mut si, 0),
-                    (&flat[e1..e2], &[][..], blocks[d], &mut vl, &mut vi, 2),
-                ] {
-                    *gen = gen.wrapping_add(1);
-                    if *gen == 0 {
-                        stamp.iter_mut().for_each(|x| *x = 0);
-                        *gen = 1;
-                    }
-                    out.clear();
-                    stack.clear();
-                    stack.extend_from_slice(roots);
-                    for &n in names {
-                        out.push(name_decl[n as usize]);
-                    }
-                    if let Some(b) = block {
-                        for rec in Block::new(bytes, st, b).without_rule_p() {
-                            let (_, e) = rec?;
-                            let mut root = |x: &Ref| {
-                                if let Ref::Main(i) = x {
-                                    stack.push(*i)
-                                }
-                            };
-                            match &e {
-                                Expr::Const(n, _) => out.push(name_decl[*n as usize]),
-                                Expr::Proj(n, _, x) => {
-                                    out.push(name_decl[*n as usize]);
-                                    root(x)
-                                }
-                                Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
-                                    root(a);
-                                    root(b)
-                                }
-                                Expr::Let(_, a, b, c) => {
-                                    root(a);
-                                    root(b);
-                                    root(c)
-                                }
-                                Expr::Nat(_) => lit |= LIT_NAT_SIG << shift,
-                                Expr::Str(_) => lit |= LIT_STR_SIG << shift,
-                                _ => {}
-                            }
-                        }
-                    }
-                    while let Some(e) = stack.pop() {
-                        let s = &mut stamp[e as usize];
-                        if *s == *gen {
-                            continue;
-                        }
-                        *s = *gen;
-                        let [n, a, b, c] = ex[e as usize];
-                        if n == NAT {
-                            lit |= LIT_NAT_SIG << shift;
-                        } else if n == STR {
-                            lit |= LIT_STR_SIG << shift;
-                        } else if n != NO {
-                            out.push(name_decl[n as usize]);
-                        }
-                        for x in [a, b, c] {
-                            if x != NO {
-                                stack.push(x);
-                            }
-                        }
-                    }
-                    out.sort_unstable();
-                    out.dedup();
+                for (value, lens, items, shift) in
+                    [(false, &mut sl, &mut si, 0), (true, &mut vl, &mut vi, 2)]
+                {
+                    seen.next();
+                    lit |= t.walk(d as u32, value, seen, stack, out)? << shift;
                     lens.push(out.len() as u32);
                     items.extend_from_slice(out);
                 }
@@ -734,7 +1296,7 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
             start: vec![0],
             items: Vec::new(),
         },
-        kinds,
+        kinds: t.kinds.clone(),
         lits: Vec::with_capacity(nd),
     };
     for (_, sl, si, vl, vi, lits) in parts {
@@ -748,4 +1310,87 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
         }
     }
     Ok(named)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    /// Levels as a file gives them: each item depends on a few before it,
+    /// its level one above theirs in its segment.
+    fn levels(n: usize, segment: usize) -> (Vec<u32>, Vec<Vec<usize>>) {
+        let mut level = vec![0u32; n];
+        let mut deps = vec![Vec::new(); n];
+        for i in 0..n {
+            for d in [1, 3, 7 + i % 13, 300] {
+                if d <= i {
+                    deps[i].push(i - d);
+                }
+            }
+            level[i] = deps[i]
+                .iter()
+                .filter(|&&j| same_segment_of(segment, i, j))
+                .map(|&j| level[j] + 1)
+                .max()
+                .unwrap_or(0);
+        }
+        (level, deps)
+    }
+
+    #[test]
+    fn by_levels_runs_every_item_after_its_dependencies_across_segments() {
+        for (segment, threads) in [(512, 4), (1000, 3), (SEGMENT, 4)] {
+            let n = 5 * segment.min(4096) + 77;
+            let (level, deps) = levels(n, segment);
+            let done: Vec<AtomicBool> = (0..n).map(|_| AtomicBool::new(false)).collect();
+            let late = AtomicBool::new(false);
+            let runs = AtomicUsize::new(0);
+            by_levels_in(segment, threads, &level, || (), |_, i| {
+                if deps[i].iter().any(|&j| !done[j].load(Ordering::SeqCst)) {
+                    late.store(true, Ordering::SeqCst);
+                }
+                runs.fetch_add(1, Ordering::SeqCst);
+                done[i].store(true, Ordering::SeqCst);
+            });
+            assert!(!late.load(Ordering::SeqCst), "segment {segment}: a job before its dependency");
+            assert_eq!(runs.load(Ordering::SeqCst), n);
+            assert!(done.iter().all(|x| x.load(Ordering::SeqCst)));
+        }
+    }
+
+    #[test]
+    fn a_panicking_job_fails_by_levels_and_hangs_no_thread() {
+        let (level, _) = levels(4 * 512 + 9, 512);
+        let r = std::panic::catch_unwind(|| {
+            by_levels_in(512, 4, &level, || (), |_, i| {
+                if i == 1500 {
+                    panic!("job 1500");
+                }
+            })
+        });
+        let e = r.expect_err("the panic is raised again");
+        assert_eq!(e.downcast_ref::<&str>(), Some(&"job 1500"));
+    }
+
+    #[test]
+    fn par_sort_sorts_as_sort_unstable() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let v: Vec<(u64, u32)> = (0..200_003u32)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % 50_000, i)
+            })
+            .collect();
+        let mut want = v.clone();
+        want.sort_unstable();
+        for t in [1, 2, 3, 5, 8] {
+            let mut got = v.clone();
+            par_sort(t, &mut got);
+            assert_eq!(got, want, "{t} threads");
+        }
+    }
 }
