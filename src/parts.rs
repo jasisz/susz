@@ -14,14 +14,15 @@
 //! converting CFSG's huge literals to decimal), and for binder names, left
 //! out because no kernel reads them ([`Enc::for_parts`]).
 //!
-//! MAIN is read in one thread (each expression's hash needs the ones it
-//! refers to); proof blocks, most of a big file, are hashed in parallel.
+//! MAIN is read in one thread (its records are checked in order); its
+//! expressions are hashed after, in parallel by depth (each expression's
+//! hash needs the ones it refers to), then the declarations and the proof
+//! blocks, in parallel too. No hash depends on the number of threads.
 
-use crate::digest::{
-    self, g, list, susz_decl, susz_expr, susz_head, DeclV, Enc, Hints, Node, Paged,
-};
+use crate::digest::{self, list, susz_decl, susz_expr, susz_head, DeclV, Enc, Hints, Node, Nodes};
 use crate::format;
 use crate::read::{self, Block, Component, Event, Expr, File, Ref};
+use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One constant's parts. A zero `value` or `hints` is empty.
@@ -182,116 +183,407 @@ pub(crate) fn par_each<T: Send, S>(
     }
 }
 
+/// `f(i)` for every `i < n`, in order, computed on `threads` threads by
+/// chunks taken as each thread finishes one.
+pub(crate) fn par_map<T: Copy + Default + Send>(
+    threads: usize,
+    n: usize,
+    f: impl Fn(usize) -> T + Sync,
+) -> Vec<T> {
+    const CHUNK: usize = 4096;
+    let mut out = vec![T::default(); n];
+    let threads = threads.clamp(1, n.div_ceil(CHUNK).max(1));
+    if threads == 1 {
+        out.iter_mut().enumerate().for_each(|(i, x)| *x = f(i));
+        return out;
+    }
+    let chunks = std::sync::Mutex::new(out.chunks_mut(CHUNK).enumerate());
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let Some((k, c)) = chunks.lock().unwrap().next() else {
+                    return;
+                };
+                for (j, x) in c.iter_mut().enumerate() {
+                    *x = f(k * CHUNK + j);
+                }
+            });
+        }
+    });
+    drop(chunks);
+    out
+}
+
+/// Sorts `v` on `threads` threads: chunks sorted in parallel, then merged
+/// pairwise, the pairs of a round in parallel. The order is the one
+/// `sort_unstable` gives for distinct items (all of them, here).
+pub(crate) fn par_sort<T: Ord + Copy + Send + Sync>(threads: usize, v: &mut Vec<T>) {
+    let n = v.len();
+    if threads <= 1 || n < 1 << 16 {
+        v.sort_unstable();
+        return;
+    }
+    let len = n.div_ceil(threads);
+    std::thread::scope(|sc| {
+        for c in v.chunks_mut(len) {
+            sc.spawn(move || c.sort_unstable());
+        }
+    });
+    let mut src = std::mem::take(v);
+    let mut dst = src.clone();
+    let mut run = len;
+    while run < n {
+        std::thread::scope(|sc| {
+            for (s, d) in src.chunks(2 * run).zip(dst.chunks_mut(2 * run)) {
+                sc.spawn(move || {
+                    let (a, b) = s.split_at(run.min(s.len()));
+                    let (mut i, mut j) = (0, 0);
+                    for x in d.iter_mut() {
+                        if j == b.len() || (i < a.len() && a[i] <= b[j]) {
+                            *x = a[i];
+                            i += 1;
+                        } else {
+                            *x = b[j];
+                            j += 1;
+                        }
+                    }
+                });
+            }
+        });
+        std::mem::swap(&mut src, &mut dst);
+        run *= 2;
+    }
+    *v = src;
+}
+
+/// A table filled by several threads at once, each slot written by one
+/// thread and read by others only after a synchronization point that
+/// follows the write (a barrier, or the end of a scope): what
+/// [`by_levels`] guarantees for the slots of its items.
+pub(crate) struct Slots<T>(Vec<UnsafeCell<T>>);
+
+// SAFETY: every access goes through `get`/`set`, whose callers promise
+// that no slot is written while another thread reads or writes it.
+unsafe impl<T: Send> Sync for Slots<T> {}
+
+impl<T: Copy> Slots<T> {
+    pub(crate) fn new(n: usize, x: T) -> Slots<T> {
+        Slots((0..n).map(|_| UnsafeCell::new(x)).collect())
+    }
+    /// # Safety
+    /// No other thread writes slot `i` meanwhile.
+    #[inline]
+    pub(crate) unsafe fn get(&self, i: usize) -> T {
+        *self.0[i].get()
+    }
+    /// # Safety
+    /// No other thread reads or writes slot `i` meanwhile.
+    #[inline]
+    pub(crate) unsafe fn set(&self, i: usize, x: T) {
+        *self.0[i].get() = x
+    }
+    pub(crate) fn into_vec(self) -> Vec<T> {
+        self.0.into_iter().map(UnsafeCell::into_inner).collect()
+    }
+}
+
+/// The hashes [`by_levels`] wrote so far, for the job of an item that
+/// reads only those of its dependencies.
+struct Done<'s>(&'s Slots<Node>);
+
+impl digest::Nodes for Done<'_> {
+    fn node(&self, id: u32) -> Node {
+        // SAFETY: a dependency's slot, written before (by_levels)
+        unsafe { self.0.get(id as usize) }
+    }
+}
+
+/// Items of [`by_levels`] are taken in segments of this many, in order.
+pub(crate) const SEGMENT: usize = 1 << 18;
+
+/// Whether items `i` and `j` of [`by_levels`] are in the same segment.
+#[inline]
+pub(crate) fn same_segment(i: usize, j: usize) -> bool {
+    i / SEGMENT == j / SEGMENT
+}
+
+/// Runs `job(state, i)` once for every item `i < level.len()`, where item
+/// `i` may read what the jobs of the items it depends on wrote, every one
+/// of them of a lower index, and of a lower level if in the same segment
+/// ([`same_segment`]): a level is a number above the levels of an item's
+/// dependencies in its segment (an expression's depth in it, a
+/// declaration's height over the ones it names).
+///
+/// With one thread, in index order. Otherwise segment by segment, and in a
+/// segment level by level: the items of a level are independent, so a
+/// level of many items is shared out among the threads by chunks, and a
+/// barrier closes it before the next level starts. A run of levels too
+/// small to be worth a barrier each is done by one thread in order while
+/// the others wait at the barrier after it. Each item's dependencies are
+/// finished, by this thread or before a barrier, before its job starts:
+/// what a job computes from them does not depend on the number of threads.
+///
+/// Segments keep what a level reads near what it writes: an item's
+/// dependencies are mostly a little before it, and a level across the
+/// whole of a big file would read them from all over its tables, out of
+/// every cache. In a segment, the items one level reads were mostly
+/// written a moment ago.
+pub(crate) fn by_levels<S>(
+    threads: usize,
+    level: &[u32],
+    init: impl Fn() -> S + Sync,
+    job: impl Fn(&mut S, usize) + Sync,
+) {
+    let n = level.len();
+    // a level with fewer items than this is not shared out
+    const PAR_MIN: usize = 2048;
+    const CHUNK: usize = 128;
+    if threads <= 1 || n < PAR_MIN {
+        let mut st = init();
+        for i in 0..n {
+            job(&mut st, i);
+        }
+        return;
+    }
+    // per segment, its items by level (a counting sort: by index within a
+    // level); steps: (lo, hi, shared) over `order`, consecutive small
+    // levels merged
+    let mut order = vec![0u32; n];
+    let mut steps: Vec<(usize, usize, bool)> = Vec::new();
+    let mut start: Vec<usize> = Vec::new();
+    for s0 in (0..n).step_by(SEGMENT) {
+        let seg = &level[s0..(s0 + SEGMENT).min(n)];
+        let top = seg.iter().copied().max().unwrap_or(0) as usize;
+        start.clear();
+        start.resize(top + 2, s0);
+        for &l in seg {
+            start[l as usize + 1] += 1;
+        }
+        for l in 0..=top {
+            start[l + 1] += start[l] - s0;
+        }
+        let mut at = start.clone();
+        for (i, &l) in seg.iter().enumerate() {
+            order[at[l as usize]] = (s0 + i) as u32;
+            at[l as usize] += 1;
+        }
+        for l in 0..=top {
+            let (lo, hi) = (start[l], start[l + 1]);
+            if hi == lo {
+                continue;
+            }
+            let shared = hi - lo >= PAR_MIN;
+            match steps.last_mut() {
+                Some(s) if !shared && !s.2 => s.1 = hi,
+                _ => steps.push((lo, hi, shared)),
+            }
+        }
+    }
+    drop(start);
+    let threads = threads.min(n.div_ceil(CHUNK));
+    let next: Vec<AtomicUsize> = steps.iter().map(|s| AtomicUsize::new(s.0)).collect();
+    let barrier = std::sync::Barrier::new(threads);
+    let (order, steps, next, barrier, init, job) = (&order, &steps, &next, &barrier, &init, &job);
+    std::thread::scope(|sc| {
+        for w in 0..threads {
+            sc.spawn(move || {
+                let mut st = init();
+                for (s, &(lo, hi, shared)) in steps.iter().enumerate() {
+                    if shared {
+                        loop {
+                            let a = next[s].fetch_add(CHUNK, Ordering::Relaxed);
+                            if a >= hi {
+                                break;
+                            }
+                            for &i in &order[a..(a + CHUNK).min(hi)] {
+                                job(&mut st, i as usize);
+                            }
+                        }
+                    } else if w == 0 {
+                        for &i in &order[lo..hi] {
+                            job(&mut st, i as usize);
+                        }
+                    }
+                    barrier.wait();
+                }
+            });
+        }
+    });
+}
+
 /// The parts of every constant of a Susz file, reading it with every
 /// check of the reader ([`crate::verify`]): MAIN, every proof block with
 /// rule P, the trailer's counts, PROOFS' fill. The failure reported is the
 /// one `verify` reports, whatever the number of threads.
+///
+/// MAIN is read once, in one thread (its records are checked in order);
+/// the read keeps what the hashes need, and hashes nothing. A name's hash
+/// needs its prefix's and an expression's its children's, so names and
+/// expressions are hashed after the read, by depth ([`by_levels`]): those
+/// of one depth in parallel, an expression read again from its record's
+/// offset; levels (few) in order between the two. Then the declarations'
+/// sigs (independent of each other) in parallel, then the proof blocks. A
+/// hash is a function of what it hashes alone: the order it is computed
+/// in changes nothing.
 pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
     let f = File::open(bytes)?;
     let mut m = f.main();
-    let mut enc = Enc::for_parts();
-    let mut nm: Paged<Node> = Paged::new();
-    let mut ex: Paged<Node> = Paged::new();
-    let mut lv: Paged<Node> = Paged::new();
-    let _ = nm.set(0, enc.anon());
-    let _ = lv.set(0, enc.zero());
-    let mut out = Parts {
-        flavour: flavour(&f),
-        decl_start: vec![0],
-        ..Parts::default()
-    };
+    // per name: its prefix and last component, and its depth in its
+    // segment (as an expression's, below); the anonymous name first
+    let mut names: Vec<(u32, Component<'_>)> = vec![(0, Component::Num(0))];
+    let mut name_depth: Vec<u32> = vec![0];
+    let mut levels: Vec<read::Level> = vec![read::Level::Param(0)];
+    // per MAIN expression: its record's offset and its depth in its
+    // segment (one more than its deepest child in the segment, 0 for an
+    // expression with none, [`by_levels`])
+    let mut off: Vec<u64> = Vec::new();
+    let mut depth: Vec<u32> = Vec::new();
+    let mut decls: Vec<read::Decl<'_>> = Vec::new();
+    let mut decl_start: Vec<u32> = vec![0];
     // (constant, block) of each theorem whose value is in a proof block
     let mut jobs: Vec<(u32, read::BlockRef)> = Vec::new();
-    for ev in m.by_ref() {
+    loop {
+        let at = m.position();
+        let Some(ev) = m.next() else { break };
         match ev? {
             Event::Name { id, prefix, part } => {
-                let p = g(&nm, prefix);
-                let h = match part {
-                    Component::Str(s) => enc.name_str(&p, s.as_bytes()),
-                    Component::Num(k) => enc.name_num(&p, k),
-                };
-                let _ = nm.set(id as u64, h);
+                debug_assert_eq!(id as usize, names.len());
+                names.push((prefix, part));
+                name_depth.push(if same_segment(prefix as usize, id as usize) {
+                    name_depth[prefix as usize] + 1
+                } else {
+                    0
+                });
             }
             Event::Level { id, level } => {
-                let h = match level {
-                    read::Level::Succ(a) => enc.succ(&g(&lv, a)),
-                    read::Level::Max(a, b) => enc.max(false, &g(&lv, a), &g(&lv, b)),
-                    read::Level::IMax(a, b) => enc.max(true, &g(&lv, a), &g(&lv, b)),
-                    read::Level::Param(n) => enc.param(&g(&nm, n)),
-                };
-                let _ = lv.set(id as u64, h);
+                debug_assert_eq!(id as usize, levels.len());
+                levels.push(level);
             }
             Event::Expr { id, expr } => {
-                let h = susz_expr(&mut enc, &expr, &nm, &lv, &ex, &[]);
-                let _ = ex.set(id as u64, h);
+                debug_assert_eq!(id as usize, off.len());
+                off.push(at);
+                let d = |x: &Ref| match x {
+                    Ref::Main(i) if same_segment(*i as usize, id as usize) => {
+                        depth[*i as usize] + 1
+                    }
+                    Ref::Main(_) => 0,
+                    Ref::Block(_) => unreachable!("MAIN refers to MAIN"),
+                };
+                let x = match &expr {
+                    Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                        d(a).max(d(b))
+                    }
+                    Expr::Let(_, a, b, c) => d(a).max(d(b)).max(d(c)),
+                    Expr::Proj(_, _, x) => d(x),
+                    _ => 0,
+                };
+                depth.push(x);
             }
             Event::Frontier { .. } => {}
             Event::Decl { decl, .. } => {
-                let c0 = out.consts.len() as u32;
-                match &decl {
-                    read::Decl::ThmBlock { head, block, all } => {
-                        let d = DeclV::Thm {
-                            head: susz_head(&nm, &ex, head),
-                            value: [0; 16],
-                            all: list(&nm, all),
-                        };
-                        out.consts.push(ConstParts {
-                            name: g(&nm, head.name),
-                            sig: enc.sig(&d),
-                            value: [0; 16],
-                            hints: [0; 16],
-                        });
+                let c0 = *decl_start.last().unwrap();
+                let n = match &decl {
+                    read::Decl::ThmBlock { block, .. } => {
                         jobs.push((c0, *block));
+                        1
                     }
-                    d => {
-                        let v = susz_decl(&nm, &ex, d, |v| g(&ex, v));
-                        let sig = enc.sig(&v);
-                        match &v {
-                            DeclV::Inductive { types, ctors, recs } => {
-                                let names = types
-                                    .iter()
-                                    .map(|t| &t.head)
-                                    .chain(ctors.iter().map(|c| &c.head))
-                                    .chain(recs.iter().map(|r| &r.head));
-                                for h in names {
-                                    out.consts.push(ConstParts {
-                                        name: h.name,
-                                        sig,
-                                        ..ConstParts::default()
-                                    });
-                                }
-                            }
-                            DeclV::Def {
-                                head, value, hints, ..
-                            } => out.consts.push(ConstParts {
-                                name: head.name,
-                                sig,
-                                value: *value,
-                                hints: hints_node(hints),
-                            }),
-                            DeclV::Thm { head, value, .. } | DeclV::Opaque { head, value, .. } => {
-                                out.consts.push(ConstParts {
-                                    name: head.name,
-                                    sig,
-                                    value: *value,
-                                    hints: [0; 16],
-                                })
-                            }
-                            DeclV::Axiom { head, .. } | DeclV::Quot { head, .. } => {
-                                out.consts.push(ConstParts {
-                                    name: head.name,
-                                    sig,
-                                    ..ConstParts::default()
-                                })
-                            }
-                        }
+                    read::Decl::Inductive(ind) => {
+                        (ind.types.len() + ind.ctors.len() + ind.recs.len()) as u32
                     }
-                }
-                out.decl_start.push(out.consts.len() as u32);
+                    _ => 1,
+                };
+                decl_start.push(c0 + n);
+                decls.push(decl);
             }
         }
     }
     let st = m.state();
+    // names by depth (a name's hash needs its prefix's)
+    let nm: Vec<Node> = {
+        let slots = Slots::new(names.len(), [0u8; 16]);
+        {
+            let (names, slots) = (&names, &slots);
+            by_levels(threads, &name_depth, Enc::for_parts, |enc, i| {
+                let h = if i == 0 {
+                    enc.anon()
+                } else {
+                    let (prefix, part) = names[i];
+                    let p = Done(slots).node(prefix);
+                    match part {
+                        Component::Str(s) => enc.name_str(&p, s.as_bytes()),
+                        Component::Num(k) => enc.name_num(&p, k),
+                    }
+                };
+                // SAFETY: item i's slot, written by its job alone
+                unsafe { slots.set(i, h) }
+            });
+        }
+        drop((names, name_depth));
+        slots.into_vec()
+    };
+    let nm = &nm[..];
+    // levels, the few there are, in order
+    let mut enc = Enc::for_parts();
+    let mut lv: Vec<Node> = Vec::with_capacity(levels.len());
+    for (i, l) in levels.iter().enumerate() {
+        let h = match *l {
+            _ if i == 0 => enc.zero(),
+            read::Level::Succ(a) => enc.succ(&lv[a as usize]),
+            read::Level::Max(a, b) => enc.max(false, &lv[a as usize], &lv[b as usize]),
+            read::Level::IMax(a, b) => enc.max(true, &lv[a as usize], &lv[b as usize]),
+            read::Level::Param(n) => enc.param(&nm[n as usize]),
+        };
+        lv.push(h);
+    }
+    drop(levels);
+    let lv = &lv[..];
+    // MAIN's expressions, by depth
+    let ex: Vec<Node> = {
+        let slots = Slots::new(off.len(), [0u8; 16]);
+        {
+            let (off, slots) = (&off, &slots);
+            by_levels(threads, &depth, Enc::for_parts, |enc, i| {
+                let e = read::main_expr_at(bytes, off[i], i as u32);
+                let h = susz_expr(enc, &e, nm, lv, &Done(slots), &[]);
+                // SAFETY: item i's slot, written by its job alone
+                unsafe { slots.set(i, h) }
+            });
+        }
+        drop((off, depth));
+        slots.into_vec()
+    };
+    let ex = &ex[..];
+    // the declarations' constants, by chunks of declarations
+    let consts = Slots::new(*decl_start.last().unwrap() as usize, ConstParts::default());
+    {
+        const CHUNK: usize = 1024;
+        let (decls, decl_start, consts) = (&decls, &decl_start, &consts);
+        par_each(
+            threads,
+            decls.len().div_ceil(CHUNK),
+            Enc::for_parts,
+            |enc, k, _: &mut Vec<()>| {
+                for d in k * CHUNK..((k + 1) * CHUNK).min(decls.len()) {
+                    let mut c = decl_start[d] as usize;
+                    let mut put = |x: ConstParts| {
+                        // SAFETY: declaration d's constants, written by
+                        // this job alone, read after the scope
+                        unsafe { consts.set(c, x) };
+                        c += 1;
+                    };
+                    decl_consts(enc, nm, ex, &decls[d], &mut put);
+                }
+                Ok(())
+            },
+        )?;
+    }
+    drop(decls);
+    let mut out = Parts {
+        consts: consts.into_vec(),
+        decl_start,
+        flavour: flavour(&f),
+        ..Parts::default()
+    };
     let values = par_each(
         threads,
         jobs.len(),
@@ -301,7 +593,7 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
             local.clear();
             for r in Block::new(bytes, st, b) {
                 let (_, e) = r?;
-                let x = susz_expr(enc, &e, &nm, &lv, &ex, local);
+                let x = susz_expr(enc, &e, nm, lv, ex, local);
                 local.push(x);
             }
             res.push((c, *local.last().expect("a block holds an expression")));
@@ -318,8 +610,76 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
         .enumerate()
         .map(|(c, p)| (p.name, c as u32))
         .collect();
-    out.by_name.sort_unstable();
+    par_sort(threads, &mut out.by_name);
     Ok(out)
+}
+
+/// The constants of one declaration, in record order, to `put`: its sig
+/// (a block's for each member), value and hints. A theorem whose value is
+/// in a proof block gets its value later.
+fn decl_consts(
+    enc: &mut Enc,
+    nm: &[Node],
+    ex: &[Node],
+    decl: &read::Decl<'_>,
+    put: &mut impl FnMut(ConstParts),
+) {
+    match decl {
+        read::Decl::ThmBlock { head, all, .. } => {
+            let d = DeclV::Thm {
+                head: susz_head(nm, ex, head),
+                value: [0; 16],
+                all: list(nm, all),
+            };
+            put(ConstParts {
+                name: nm[head.name as usize],
+                sig: enc.sig(&d),
+                value: [0; 16],
+                hints: [0; 16],
+            });
+        }
+        d => {
+            let v = susz_decl(nm, ex, d, |v| ex[v as usize]);
+            let sig = enc.sig(&v);
+            match &v {
+                DeclV::Inductive { types, ctors, recs } => {
+                    let names = types
+                        .iter()
+                        .map(|t| &t.head)
+                        .chain(ctors.iter().map(|c| &c.head))
+                        .chain(recs.iter().map(|r| &r.head));
+                    for h in names {
+                        put(ConstParts {
+                            name: h.name,
+                            sig,
+                            ..ConstParts::default()
+                        });
+                    }
+                }
+                DeclV::Def {
+                    head, value, hints, ..
+                } => put(ConstParts {
+                    name: head.name,
+                    sig,
+                    value: *value,
+                    hints: hints_node(hints),
+                }),
+                DeclV::Thm { head, value, .. } | DeclV::Opaque { head, value, .. } => {
+                    put(ConstParts {
+                        name: head.name,
+                        sig,
+                        value: *value,
+                        hints: [0; 16],
+                    })
+                }
+                DeclV::Axiom { head, .. } | DeclV::Quot { head, .. } => put(ConstParts {
+                    name: head.name,
+                    sig,
+                    ..ConstParts::default()
+                }),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -749,4 +1109,29 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
         }
     }
     Ok(named)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn par_sort_sorts_as_sort_unstable() {
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let v: Vec<(u64, u32)> = (0..200_003u32)
+            .map(|i| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x % 50_000, i)
+            })
+            .collect();
+        let mut want = v.clone();
+        want.sort_unstable();
+        for t in [1, 2, 3, 5, 8] {
+            let mut got = v.clone();
+            par_sort(t, &mut got);
+            assert_eq!(got, want, "{t} threads");
+        }
+    }
 }

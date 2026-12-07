@@ -1767,6 +1767,61 @@ impl<'a> Iterator for Main<'a> {
     }
 }
 
+/// The MAIN expression record whose tag byte is at `off`, read again as
+/// expression `id`: for a tool that read MAIN once with [`Main`] (every
+/// check made there), kept each expression's offset, and comes back to the
+/// expressions out of order (Kompot's parts hash MAIN by depth, in
+/// parallel). Gives what [`Main`] gave for the record. Panics on a record
+/// [`Main`] did not accept.
+pub fn main_expr_at(bytes: &[u8], off: u64, id: u32) -> Expr<'_> {
+    const OK: &str = "a MAIN record the reader accepted";
+    let mut c = Cur {
+        b: bytes,
+        p: off as usize,
+    };
+    let c = &mut c;
+    let back = |d: u64| Ref::Main(id - d as u32);
+    let tag = c.byte().expect(OK);
+    let v = |c: &mut Cur<'_>| c.v().expect(OK);
+    match tag {
+        10 => {
+            let f = back(v(c));
+            Expr::App(f, back(v(c)))
+        }
+        7 => Expr::BVar(v(c)),
+        8 => Expr::Sort(v(c) as u32),
+        9 => {
+            let n = v(c) as u32;
+            Expr::Const(n, c.ids(|_| Ok(())).expect(OK))
+        }
+        11 | 12 => {
+            let bi = c.byte().expect(OK);
+            let n = v(c) as u32;
+            let t = back(v(c));
+            let b = back(v(c));
+            if tag == 11 {
+                Expr::Lam(bi, n, t, b)
+            } else {
+                Expr::Pi(bi, n, t, b)
+            }
+        }
+        13 => {
+            let n = v(c) as u32;
+            let t = back(v(c));
+            let x = back(v(c));
+            Expr::Let(n, t, x, back(v(c)))
+        }
+        14 => Expr::Nat(c.nat().expect(OK)),
+        15 => Expr::Str(c.string().expect(OK)),
+        16 => {
+            let n = v(c) as u32;
+            let i = v(c);
+            Expr::Proj(n, i, back(v(c)))
+        }
+        _ => panic!("{OK}: tag {tag}"),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Proof blocks
 

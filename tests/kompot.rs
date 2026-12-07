@@ -1649,3 +1649,77 @@ fn the_executable_pinned_is_the_one_running() {
     assert_eq!(pin.sha256, susz::kompot::sha256_file(&exe).unwrap());
     assert!(pin.verify().is_ok());
 }
+
+/// An export big enough for every parallel path of `carry` (expressions
+/// hashed by depth, keys by height, levels shared out among threads): `n`
+/// definitions, each naming `A` and the one an eighth of its index down,
+/// in a value deep enough for several depths; `changed` takes another
+/// value in S' (so that some do not carry).
+fn wide(n: usize, changed: usize) -> Vec<D> {
+    let name = |i: usize| -> &'static str { Box::leak(format!("w{i}").into_boxed_str()) };
+    let mut d = vec![D::Axiom("A", E::Sort(1)), D::Ind("I")];
+    for i in 0..n {
+        let below = if i == 0 { c("A") } else { c(name(i / 8)) };
+        let k = if i == changed { 1_000_000 } else { i as u64 };
+        let v = app(app(app(below, E::Nat(k)), c("A")), c("I.mk"));
+        d.push(D::Def(name(i), E::Sort(1), v, 1));
+    }
+    d
+}
+
+#[test]
+fn carry_is_the_same_on_one_thread_and_on_four() {
+    let (s, s2) = (
+        pack(&wide(6000, usize::MAX), false),
+        pack(&wide(6000, 77), false),
+    );
+    for (x, threads) in [(&s, 4), (&s2, 3)] {
+        let (p1, pn) = (
+            parts::parts(x, 1).unwrap(),
+            parts::parts(x, threads).unwrap(),
+        );
+        assert_eq!(p1.consts, pn.consts);
+        assert_eq!(p1.decl_start, pn.decl_start);
+        let (n1, nn) = (
+            parts::named(x, 1).unwrap(),
+            parts::named(x, threads).unwrap(),
+        );
+        let (k1, kn) = (
+            susz::statickey::keys_threads(&p1, &n1, 1),
+            susz::statickey::keys_threads(&pn, &nn, threads),
+        );
+        assert_eq!(k1.key, kn.key);
+        assert_eq!(k1.sig_key, kn.sig_key);
+        assert!(k1.key.iter().filter(|k| k.is_some()).count() > 6000);
+    }
+    // K for S: every seventh declaration uncarryable (the static key may
+    // carry it), every eleventh with a listed read of its value's first
+    // name (the closure)
+    let mut k = kompot_for(&s, HashMap::new());
+    for (d, t) in k.traces.iter_mut().enumerate() {
+        t.uncarryable = d % 7 == 3;
+        if d % 11 == 5 {
+            t.reads = vec![Trace::read(0, Part::Sig)];
+        }
+    }
+    let (a, sa) = carry(&s, &k, &s2, 1).unwrap();
+    let (b, sb) = carry(&s, &k, &s2, 4).unwrap();
+    assert_eq!(a.to_bytes(), b.to_bytes());
+    let counts = |x: &Summary| {
+        (
+            (
+                x.decls,
+                x.carried,
+                x.by_reason,
+                x.carried_trace,
+                x.carried_static,
+            ),
+            (x.static_alone, x.no_key, x.decls_new, x.to_check, x.fresh),
+            (x.listed_reads, x.closure_reads, x.key_reads),
+        )
+    };
+    assert_eq!(counts(&sa), counts(&sb));
+    // both layers and both outcomes were used
+    assert!(sa.carried_trace > 0 && sa.carried_static > 0);
+    assert!(sa.to_check > 0 && sa.key_reads > 0);
+}

@@ -9,6 +9,7 @@
 use crate::digest;
 use crate::kompot::{self, Binding, Counts, Kompot, Outcome, Part, Trace};
 use crate::parts::{self, Named, Parts};
+use crate::read;
 use crate::statickey::{self, Keys};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -122,8 +123,9 @@ pub struct Summary {
     /// the static key does not know (section 7.2).
     pub static_refused: Option<crate::kompot::Name>,
     /// Wall time of the steps: SHA-256 of both files, parts of both,
-    /// names of both files' records, static keys of both, the rest
-    /// (closures included).
+    /// names of both files' records (computed at the same time as the
+    /// parts: the two overlap), static keys of both, the rest (closures
+    /// included).
     pub hash: Duration,
     pub parts: Duration,
     pub named: Duration,
@@ -227,14 +229,35 @@ pub fn carry_opts(
     };
     sum.hash = t.elapsed();
     k.check_sha256(&h).map_err(Error::Kompot)?;
-    let t = Instant::now();
-    // both files at once: each reads MAIN in one thread
-    let (p, p2) = std::thread::scope(|sc| {
-        let a = sc.spawn(|| parts::parts(s, threads));
-        let b = parts::parts(s2, threads);
-        (a.join().unwrap(), b)
+    // Both files at once, and of each its parts and the names of its
+    // records at once: each of the four reads MAIN in one thread, so they
+    // overlap (the names only for files read by the same rules, known
+    // from their sections). Failures are reported in the order they were
+    // when the four ran one after another: S's parts, S''s, the counts,
+    // then the names.
+    let fl = |b: &[u8]| read::File::open(b).ok().map(|f| parts::flavour(&f));
+    let named_too = matches!((fl(s), fl(s2)), (Some(a), Some(b)) if a == b);
+    let timed = |f: &dyn Fn() -> Result<Named, digest::Error>| {
+        let t = Instant::now();
+        (f(), t.elapsed())
+    };
+    let ((p, tp), (p2, tp2), named_both) = std::thread::scope(|sc| {
+        let a = sc.spawn(|| {
+            let t = Instant::now();
+            (parts::parts(s, threads), t.elapsed())
+        });
+        let b = sc.spawn(|| {
+            let t = Instant::now();
+            (parts::parts(s2, threads), t.elapsed())
+        });
+        let named = named_too.then(|| {
+            let c = sc.spawn(|| timed(&|| parts::named(s, threads)));
+            let d = timed(&|| parts::named(s2, threads));
+            (c.join().unwrap(), d)
+        });
+        (a.join().unwrap(), b.join().unwrap(), named)
     });
-    sum.parts = t.elapsed();
+    sum.parts = tp.max(tp2);
     let p = p.map_err(|e| Error::Susz(0, e))?;
     let p2 = p2.map_err(|e| Error::Susz(1, e))?;
     k.check_counts(&counts(&p)).map_err(Error::Kompot)?;
@@ -243,25 +266,24 @@ pub fn carry_opts(
     // (section 7.2)
     sum.static_refused = statickey::unknown_builtin(&k.producer.builtins).cloned();
     let static_ok = sum.static_refused.is_none();
-    let t = Instant::now();
-    let (named, named2) = if same_flavour {
-        let (a, b) = std::thread::scope(|sc| {
-            let a = sc.spawn(|| parts::named(s, threads));
-            (a.join().unwrap(), parts::named(s2, threads))
-        });
-        (
-            a.map_err(|e| Error::Susz(0, e))?,
-            b.map_err(|e| Error::Susz(1, e))?,
-        )
-    } else {
-        (Named::default(), Named::default())
+    let (named, named2) = match (same_flavour, named_both) {
+        (true, Some(((a, ta), (b, tb)))) => {
+            sum.named = ta.max(tb);
+            (
+                a.map_err(|e| Error::Susz(0, e))?,
+                b.map_err(|e| Error::Susz(1, e))?,
+            )
+        }
+        _ => (Named::default(), Named::default()),
     };
-    sum.named = t.elapsed();
     let t = Instant::now();
     let (keys, keys2) = if same_flavour {
         std::thread::scope(|sc| {
-            let a = sc.spawn(|| statickey::keys(&p, &named));
-            (a.join().unwrap(), statickey::keys(&p2, &named2))
+            let a = sc.spawn(|| statickey::keys_threads(&p, &named, threads));
+            (
+                a.join().unwrap(),
+                statickey::keys_threads(&p2, &named2, threads),
+            )
         })
     } else {
         (Keys::default(), Keys::default())
@@ -271,16 +293,16 @@ pub fn carry_opts(
     let nd = p.decls();
     // per declaration of S: the declaration of S' with the same first
     // name and an equal sig (a block's sig covers all its members), or NONE
-    let sig2: Vec<u32> = (0..nd as u32)
-        .map(|y| {
-            let a = &p.consts[p.decl_consts(y).start as usize];
-            match p2.lookup(&a.name) {
-                Some(c2) if p2.consts[c2 as usize].sig == a.sig => p2.decl_of(c2),
-                Some(_) => SIG_CHANGED,
-                None => NONE,
-            }
-        })
-        .collect();
+    // (lookups by name in a sorted table: one per declaration, in
+    // parallel, as is `d2_of`)
+    let sig2: Vec<u32> = parts::par_map(threads, nd, |y| {
+        let a = &p.consts[p.decl_consts(y as u32).start as usize];
+        match p2.lookup(&a.name) {
+            Some(c2) if p2.consts[c2 as usize].sig == a.sig => p2.decl_of(c2),
+            Some(_) => SIG_CHANGED,
+            None => NONE,
+        }
+    });
     let builtins: Vec<Option<u32>> = k
         .producer
         .builtins
@@ -306,14 +328,12 @@ pub fn carry_opts(
 
     let n2 = p2.decls();
     // the declaration of S' whose first name is D's
-    let d2_of: Vec<Option<u32>> = (0..nd as u32)
-        .map(|d| {
-            let first = p.decl_consts(d).start;
-            p2.lookup(&p.consts[first as usize].name)
-                .filter(|&c| p2.decl_consts(p2.decl_of(c)).start == c)
-                .map(|c| p2.decl_of(c))
-        })
-        .collect();
+    let d2_of: Vec<Option<u32>> = parts::par_map(threads, nd, |d| {
+        let first = p.decl_consts(d as u32).start;
+        p2.lookup(&p.consts[first as usize].name)
+            .filter(|&c| p2.decl_consts(p2.decl_of(c)).start == c)
+            .map(|c| p2.decl_of(c))
+    });
     let cx = Cx {
         k,
         p: &p,
@@ -332,7 +352,9 @@ pub fn carry_opts(
     };
     // in parallel, by chunks of declarations: (d, verdict, K' trace)
     let next = AtomicUsize::new(0);
-    const CHUNK: usize = 512;
+    // small chunks: a declaration's closure may be far larger than most
+    // (no verdict depends on which thread computes it)
+    const CHUNK: usize = 64;
     let results: Vec<Vec<(u32, Verdict)>> = std::thread::scope(|sc| {
         let hs: Vec<_> = (0..threads.min(nd.div_ceil(CHUNK)).max(1))
             .map(|_| {

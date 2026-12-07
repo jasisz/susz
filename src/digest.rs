@@ -984,15 +984,40 @@ pub(crate) fn g(t: &Paged<Node>, id: u32) -> Node {
     t.get(id as u64).expect("an id the reader checked")
 }
 
-pub(crate) fn list(t: &Paged<Node>, ids: &read::Ids) -> Vec<Node> {
-    ids.iter().map(|x| g(t, x)).collect()
+/// A table of MAIN expression hashes by id: the digest's [`Paged`] (filled
+/// as MAIN is read), or a plain vector (Kompot's parts, filled out of order
+/// before the declarations are hashed).
+pub(crate) trait Nodes {
+    fn node(&self, id: u32) -> Node;
 }
 
-pub(crate) fn susz_head(nm: &Paged<Node>, ex: &Paged<Node>, h: &read::Head) -> Head {
+impl Nodes for Paged<Node> {
+    #[inline]
+    fn node(&self, id: u32) -> Node {
+        g(self, id)
+    }
+}
+
+impl Nodes for [Node] {
+    #[inline]
+    fn node(&self, id: u32) -> Node {
+        self[id as usize]
+    }
+}
+
+pub(crate) fn list<N: Nodes + ?Sized>(t: &N, ids: &read::Ids) -> Vec<Node> {
+    ids.iter().map(|x| t.node(x)).collect()
+}
+
+pub(crate) fn susz_head<N: Nodes + ?Sized, X: Nodes + ?Sized>(
+    nm: &N,
+    ex: &X,
+    h: &read::Head,
+) -> Head {
     Head {
-        name: g(nm, h.name),
+        name: nm.node(h.name),
         params: list(nm, &h.params),
-        ty: g(ex, h.ty),
+        ty: ex.node(h.ty),
     }
 }
 
@@ -1015,9 +1040,9 @@ fn first_name(d: &read::Decl) -> Option<u32> {
     }
 }
 
-pub(crate) fn susz_decl(
-    nm: &Paged<Node>,
-    ex: &Paged<Node>,
+pub(crate) fn susz_decl<N: Nodes + ?Sized, X: Nodes + ?Sized>(
+    nm: &N,
+    ex: &X,
     d: &read::Decl,
     value: impl Fn(u32) -> Node,
 ) -> DeclV {
@@ -1092,7 +1117,7 @@ pub(crate) fn susz_decl(
                 .map(|c| Ctor {
                     head: head(&c.head),
                     is_unsafe: c.is_unsafe,
-                    induct: g(nm, c.induct),
+                    induct: nm.node(c.induct),
                     cidx: c.cidx,
                     num_params: c.num_params,
                     num_fields: c.num_fields,
@@ -1113,7 +1138,7 @@ pub(crate) fn susz_decl(
                         .rules
                         .iter()
                         .map(|x| RecRule {
-                            ctor: g(nm, x.ctor),
+                            ctor: nm.node(x.ctor),
                             nfields: x.nfields,
                             rhs: value(x.rhs),
                         })
@@ -1126,37 +1151,37 @@ pub(crate) fn susz_decl(
     }
 }
 
-pub(crate) fn susz_expr(
+pub(crate) fn susz_expr<N: Nodes + ?Sized, X: Nodes + ?Sized>(
     enc: &mut Enc,
     e: &Expr,
-    nm: &Paged<Node>,
-    lv: &Paged<Node>,
-    ex: &Paged<Node>,
+    nm: &N,
+    lv: &N,
+    ex: &X,
     local: &[Node],
 ) -> Node {
     let r = |x: &Ref| match x {
-        Ref::Main(i) => g(ex, *i),
+        Ref::Main(i) => ex.node(*i),
         Ref::Block(k) => local[*k as usize],
     };
     match e {
         Expr::BVar(i) => enc.bvar(*i),
-        Expr::Sort(l) => enc.sort(&g(lv, *l)),
+        Expr::Sort(l) => enc.sort(&lv.node(*l)),
         Expr::Const(n, us) => {
-            enc.const_start(&g(nm, *n), us.len());
+            enc.const_start(&nm.node(*n), us.len());
             for u in us.iter() {
-                enc.push(&g(lv, u));
+                enc.push(&lv.node(u));
             }
             enc.const_end()
         }
         Expr::App(f, a) => enc.app(&r(f), &r(a)),
-        Expr::Lam(bi, n, t, b) => enc.binder(false, *bi, &g(nm, *n), &r(t), &r(b)),
-        Expr::Pi(bi, n, t, b) => enc.binder(true, *bi, &g(nm, *n), &r(t), &r(b)),
-        Expr::Let(n, t, v, b) => enc.let_e(&g(nm, *n), &r(t), &r(v), &r(b)),
+        Expr::Lam(bi, n, t, b) => enc.binder(false, *bi, &nm.node(*n), &r(t), &r(b)),
+        Expr::Pi(bi, n, t, b) => enc.binder(true, *bi, &nm.node(*n), &r(t), &r(b)),
+        Expr::Let(n, t, v, b) => enc.let_e(&nm.node(*n), &r(t), &r(v), &r(b)),
         // minimal little-endian bytes to canonical decimal
         Expr::Nat(b) if enc.nat_le => enc.nat_le(b),
         Expr::Nat(b) => enc.nat(crate::format::nat_to_decimal(b).as_bytes()),
         Expr::Str(s) => enc.str_lit(s.as_bytes()),
-        Expr::Proj(n, i, x) => enc.proj(&g(nm, *n), *i, &r(x)),
+        Expr::Proj(n, i, x) => enc.proj(&nm.node(*n), *i, &r(x)),
     }
 }
 
