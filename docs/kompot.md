@@ -473,7 +473,9 @@ alone. The other traces are empty; flags are 0.
 The closures are not written into K': the **allow-list** of a carried
 declaration D' of S', what the trap of a sample makes visible (sections
 7.3, 8.2), is derived from S' and K' by the reader of the sample (susz:
-`carry::Allow`, the one implementation both kernels use):
+`allow::Allow`, the one implementation both kernels use; it walks only
+the declarations the sample reaches, by the names of their records that
+a `Source` gives: the kernel's own loaded terms, or MAIN read again):
 
 - carried by its trace: the listed reads of its record, and its closure,
   C(D) of section 6.1 taken in S' with those reads: a `sig` read of the
@@ -676,8 +678,8 @@ from `--brew`. A kernel that cannot write traces has neither option.
 A declaration carried by its static key is sampled with the trap, over
 its Merkle closure; one carried by its trace over its listed reads and
 closure. Both are derived by the reader of the sample, the kernel, with
-susz's `carry::Allow` (section 7.1), once per check and only when the
-sample is not empty; `--kompot-sample 0` samples nothing.
+susz's `allow::Allow` (section 7.1), once per check and only when the
+sample is not empty, over the declarations the sample reaches; `--kompot-sample 0` samples nothing.
 
 Gruszka has both options in every build: its checker is compiled twice,
 as two crates, and a plain run uses the one whose tracer does nothing, so
@@ -906,10 +908,9 @@ Pestka exp/sample-closure).** `carry` no longer writes closures into K'
 listed reads, one carried by the static key an empty untraced record.
 `Cx::one` derives C(D) itself on the next carry, and the closure reads
 were only the trap's allow-list. The kernel that samples derives the
-allow-lists (section 7.1, `carry::Allow`, one implementation for both
-kernels) from S''s parts and the names of its records, once per check
-and only when the sample is not empty (`--kompot-sample 0` builds
-nothing). Against the closures an older `carry` (8c828a8) wrote: the
+allow-lists (section 7.1, `allow::Allow`, one implementation for both
+kernels) from the names of S''s records, once per check and only when
+the sample is not empty (`--kompot-sample 0` derives nothing). Against the closures an older `carry` (8c828a8) wrote: the
 derived allow-list is equal for every carried declaration on the six
 pairs (lcomm, max3, u52, ch40261, kmgen, j3syl; K brewed by Gruszka and by
 Pestka; by trace, and with `--static-only` by the Merkle closure, 24 runs)
@@ -919,16 +920,40 @@ read dropped from K' makes the run fail (Gruszka: the trap, exit 3;
 Pestka: a declaration not accepted under the trap, exit 2, where some
 drops let its check go on without the value for over a minute).
 
-Gruszka, 8 workers, interleaved, two rounds (before: closures in K'):
+The first version built S''s parts and the names of all its records for
+the allow-lists: 5.2 s and 1.3 GB more on Mathlib (check with K' 2.8 s
+to 7.6 s), minutes on CFSG. The allow-lists are now lazy (`allow`): the
+closures walk only the declarations the sample reaches (the listed
+reads, the sig closure, the Merkle closure), each one's sig and value
+asked once of a `Source`. Gruszka's source is its own load (the MAIN
+nodes and constant rows it built; a proof block is decoded when a value
+is asked), so MAIN is not read again; Pestka's host reads MAIN once more
+without hashing (`FileSource`), on a thread of its own from
+`Kompot.begin` on, while Pestka reads the file, when its arguments drink
+with a sample that may not be empty. Equal to the old closures on the
+six pairs × two kernels × trace and static key (`allow_diff` with
+`FileSource`; Gruszka's source against `FileSource` for every carried
+declaration with `GRUSZKA_KOMPOT_ALLOW_CHECK`) and on Mathlib.
+
+8 workers, interleaved, two rounds (before: closures in K'):
 
 | | K' | carry | check with K' (sample) |
 | --- | --- | --- | --- |
-| Mathlib, before | 173.6 MB | 9.4 s, 7.81 GB | 2.8 s, 2.68 GB (7,020) |
-| Mathlib, after | 51.6 MB | 8.7 s, 7.79 GB | 7.6 s, 3.98 GB (7,020) |
-| j3syl, before | 12.1 MB | 0.49 s, 0.49 GB | 0.6–1.3 s, 0.66–1.07 GB (1,348) |
-| j3syl, after | 7.1 MB | 0.47 s, 0.48 GB | 0.8–1.5 s, 0.76–1.13 GB (1,348) |
+| Gruszka, Mathlib, before | 173.6 MB | 9.3–9.5 s, 7.75–7.80 GB | 2.73–2.76 s, 2.67–2.69 GB (7,020) |
+| Gruszka, Mathlib, after | 51.6 MB | 8.4 s, 7.74–7.76 GB | 2.35–2.45 s, 1.73–1.76 GB (7,020) |
+| Gruszka, j3syl, before | 12.1 MB | 0.48–0.49 s, 0.50 GB | 0.62–1.25 s, 0.66–1.07 GB (1,348) |
+| Gruszka, j3syl, after | 7.1 MB | 0.44–0.46 s, 0.46–0.47 GB | 0.59–1.29 s, 0.62–1.01 GB (1,348) |
+| Pestka, Mathlib, before | | | 13.3 s, 5.00 GB (6,951) |
+| Pestka, Mathlib, after | | | 12.0 s, 3.77–3.83 GB (6,951) |
+| Pestka, j3syl, before | | | 1.17–1.19 s, 0.50 GB (1,344) |
+| Pestka, j3syl, after | | | 1.11–1.13 s, 0.36–0.37 GB (1,344) |
 
-K' is K's size again (Mathlib 51.6 MB, j3syl 7.09 MB against 7.17 MB
-for K). The price is in the check with K': building S''s parts and names
-takes 5.2 s and 1.3 GB on Mathlib (0.17 s on j3syl), where the check
-itself takes 2.8 s.
+The derivation itself takes 0.07 s on Mathlib (both kernels; Pestka's
+early read of MAIN, 1.5 s, overlaps its own) and 0.01 s on j3syl. The
+sample reaches 80–82 thousand of Mathlib's 1.40 million sigs and values
+(5.8 %) and 13–33 thousand of j3syl's 273 thousand (5–12 %): the cost
+follows the sample, not S'. A check with K' is lighter than before, as it
+no longer reads 120 MB of closures. A full sample by the static key is
+the heavy case: j3syl's 133,780 Merkle closures, 162 million reads, take
+3.5–5.7 s, and Pestka's check of all of them (holding every list) needs
+more than 12 GB.

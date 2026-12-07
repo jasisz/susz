@@ -879,202 +879,365 @@ pub const LIT_NAT_VAL: u8 = 4;
 /// [`Named::lits`]: a String literal in the value (or proof block).
 pub const LIT_STR_VAL: u8 = 8;
 
-/// The names of every declaration's records, for `carry`'s closure.
-/// Reads MAIN in one thread; each declaration's terms are walked in
-/// parallel (`threads`), proof blocks included.
-pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
-    const NO: u32 = u32::MAX;
-    // in `ex`'s name slot: a literal, not a name
-    const NAT: u32 = u32::MAX - 1;
-    const STR: u32 = u32::MAX - 2;
-    let f = File::open(bytes)?;
-    let mut m = f.main();
-    // per MAIN expression: its name (or NO), then up to three children
-    let mut ex: Vec<[u32; 4]> = Vec::new();
-    // per declaration: sig roots, sig name fields, value roots (MAIN ids
-    // and name ids, flat), and its proof block
-    let mut flat: Vec<u32> = Vec::new();
-    let mut ends: Vec<[u64; 3]> = Vec::new();
-    let mut blocks: Vec<Option<read::BlockRef>> = Vec::new();
-    let mut kinds: Vec<u8> = Vec::new();
-    let r = |x: &Ref| match x {
-        Ref::Main(i) => *i,
-        Ref::Block(_) => unreachable!("MAIN refers to MAIN"),
-    };
-    for ev in m.by_ref() {
-        match ev? {
-            Event::Expr { id, expr } => {
-                debug_assert_eq!(id as usize, ex.len());
-                ex.push(match &expr {
-                    Expr::Const(n, _) => [*n, NO, NO, NO],
-                    Expr::Proj(n, _, x) => [*n, r(x), NO, NO],
-                    Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
-                        [NO, r(a), r(b), NO]
-                    }
-                    Expr::Let(_, a, b, c) => [NO, r(a), r(b), r(c)],
-                    Expr::Nat(_) => [NAT, NO, NO, NO],
-                    Expr::Str(_) => [STR, NO, NO, NO],
-                    _ => [NO; 4],
-                });
+/// What a walk of terms has met already ([`Terms::walk`]).
+pub trait Seen {
+    /// Marks MAIN expression `e`; false if it was marked before.
+    fn mark(&mut self, e: u32) -> bool;
+}
+
+/// [`Seen`] by a stamp per MAIN expression: for walking every declaration.
+pub struct Stamps {
+    stamp: Vec<u32>,
+    gen: u32,
+}
+
+impl Stamps {
+    pub fn new(exprs: usize) -> Stamps {
+        Stamps { stamp: vec![0; exprs], gen: 0 }
+    }
+    fn next(&mut self) {
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.stamp.iter_mut().for_each(|x| *x = 0);
+            self.gen = 1;
+        }
+    }
+}
+
+impl Seen for Stamps {
+    fn mark(&mut self, e: u32) -> bool {
+        let s = &mut self.stamp[e as usize];
+        if *s == self.gen {
+            return false;
+        }
+        *s = self.gen;
+        true
+    }
+}
+
+impl Seen for std::collections::HashSet<u32, BuildFx> {
+    fn mark(&mut self, e: u32) -> bool {
+        self.insert(e)
+    }
+}
+
+/// A multiplicative hash of u32 keys, for small sets of ids.
+#[derive(Default, Clone, Copy)]
+pub struct BuildFx;
+
+pub struct Fx(u64);
+
+impl std::hash::Hasher for Fx {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+        }
+    }
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+}
+
+impl std::hash::BuildHasher for BuildFx {
+    type Hasher = Fx;
+    fn build_hasher(&self) -> Fx {
+        Fx(0)
+    }
+}
+
+/// The names and literals of proof block `b`'s records: `name` gets the
+/// name id of every constant and projection, `main` every MAIN expression
+/// a record refers to. Returns [`LIT_NAT_SIG`] and [`LIT_STR_SIG`] bits.
+pub fn block_refs(
+    bytes: &[u8],
+    st: &read::State,
+    b: read::BlockRef,
+    mut name: impl FnMut(u32),
+    mut main: impl FnMut(u32),
+) -> Result<u8, read::Failure> {
+    let mut lit = 0u8;
+    for rec in Block::new(bytes, st, b).without_rule_p() {
+        let (_, e) = rec?;
+        let mut root = |x: &Ref| {
+            if let Ref::Main(i) = x {
+                main(*i)
             }
-            Event::Decl { decl, .. } => {
-                use read::Decl as D;
-                kinds.push(decl.kind());
-                let mut block = None;
-                let mut e = [0u64; 3];
-                match &decl {
-                    D::Axiom { head, .. } | D::Quot { head, .. } => {
-                        flat.push(head.ty);
-                        e[0] = flat.len() as u64;
-                        e[1] = e[0];
-                    }
-                    D::Defn { head, value, .. }
-                    | D::Thm { head, value, .. }
-                    | D::Opaque { head, value, .. } => {
-                        flat.push(head.ty);
-                        e[0] = flat.len() as u64;
-                        e[1] = e[0];
-                        flat.push(*value);
-                    }
-                    D::ThmBlock { head, block: b, .. } => {
-                        flat.push(head.ty);
-                        e[0] = flat.len() as u64;
-                        e[1] = e[0];
-                        block = Some(*b);
-                    }
-                    D::Inductive(ind) => {
-                        for t in &ind.types {
-                            flat.push(t.head.ty);
-                        }
-                        for c in &ind.ctors {
-                            flat.push(c.head.ty);
-                        }
-                        for x in &ind.recs {
-                            flat.push(x.head.ty);
-                            for rule in &x.rules {
-                                flat.push(rule.rhs);
-                            }
-                        }
-                        e[0] = flat.len() as u64;
-                        for t in &ind.types {
-                            flat.extend(t.all.iter());
-                            flat.extend(t.ctors.iter());
-                        }
-                        for c in &ind.ctors {
-                            flat.push(c.induct);
-                        }
-                        for x in &ind.recs {
-                            flat.extend(x.all.iter());
-                            for rule in &x.rules {
-                                flat.push(rule.ctor);
-                            }
-                        }
-                        e[1] = flat.len() as u64;
-                    }
-                }
-                e[2] = flat.len() as u64;
-                ends.push(e);
-                blocks.push(block);
+        };
+        match &e {
+            Expr::Const(n, _) => name(*n),
+            Expr::Proj(n, _, x) => {
+                name(*n);
+                root(x)
             }
+            Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                root(a);
+                root(b)
+            }
+            Expr::Let(_, a, b, c) => {
+                root(a);
+                root(b);
+                root(c)
+            }
+            Expr::Nat(_) => lit |= LIT_NAT_SIG,
+            Expr::Str(_) => lit |= LIT_STR_SIG,
             _ => {}
         }
     }
-    let st = m.state();
+    Ok(lit)
+}
+
+/// The declaration of S that declares `name` (a name of string
+/// components), if one does, by the reader's canonical names.
+pub fn declaring(bytes: &[u8], st: &read::State, name: &[&str]) -> Option<u32> {
+    let mut c = crate::canon::ANON;
+    for s in name {
+        c = st.canon.find(bytes, c, crate::canon::Part::Str(s.as_bytes()))?;
+    }
+    st.canon_decl.get(c as usize).copied().filter(|&d| d != UNDECLARED)
+}
+
+/// MAIN read once for the names of records ([`named`], and
+/// [`crate::allow::FileSource`]): per MAIN expression its name and
+/// children, per declaration its roots and name fields.
+pub struct Terms<'b> {
+    bytes: &'b [u8],
+    st: read::State,
+    // per MAIN expression: its name (or NO), then up to three children
+    ex: Vec<[u32; 4]>,
+    // per declaration: sig roots, sig name fields, value roots (MAIN ids
+    // and name ids, flat), and its proof block
+    flat: Vec<u32>,
+    ends: Vec<[u64; 3]>,
+    blocks: Vec<Option<read::BlockRef>>,
+    /// Per declaration, its kind byte ([`read::Decl::kind`]).
+    pub kinds: Vec<u8>,
+    /// Per declaration, its first constant; then the number of constants.
+    pub consts: Vec<u32>,
     // name id -> declaring declaration
-    let name_decl: Vec<u32> = st
-        .name_canon
-        .iter()
-        .map(|&c| st.canon_decl.get(c as usize).copied().unwrap_or(UNDECLARED))
-        .collect();
-    let nd = ends.len();
-    let nex = ex.len();
+    name_decl: Vec<u32>,
+}
+
+const NO: u32 = u32::MAX;
+// in `ex`'s name slot: a literal, not a name
+const NAT: u32 = u32::MAX - 1;
+const STR: u32 = u32::MAX - 2;
+
+impl<'b> Terms<'b> {
+    /// Reads MAIN of `bytes` (one thread), with the reader's checks.
+    pub fn read(bytes: &'b [u8]) -> Result<Terms<'b>, digest::Error> {
+        let f = File::open(bytes)?;
+        let mut m = f.main();
+        let mut ex: Vec<[u32; 4]> = Vec::new();
+        let mut flat: Vec<u32> = Vec::new();
+        let mut ends: Vec<[u64; 3]> = Vec::new();
+        let mut blocks: Vec<Option<read::BlockRef>> = Vec::new();
+        let mut kinds: Vec<u8> = Vec::new();
+        let mut consts: Vec<u32> = vec![0];
+        let r = |x: &Ref| match x {
+            Ref::Main(i) => *i,
+            Ref::Block(_) => unreachable!("MAIN refers to MAIN"),
+        };
+        for ev in m.by_ref() {
+            match ev? {
+                Event::Expr { id, expr } => {
+                    debug_assert_eq!(id as usize, ex.len());
+                    ex.push(match &expr {
+                        Expr::Const(n, _) => [*n, NO, NO, NO],
+                        Expr::Proj(n, _, x) => [*n, r(x), NO, NO],
+                        Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                            [NO, r(a), r(b), NO]
+                        }
+                        Expr::Let(_, a, b, c) => [NO, r(a), r(b), r(c)],
+                        Expr::Nat(_) => [NAT, NO, NO, NO],
+                        Expr::Str(_) => [STR, NO, NO, NO],
+                        _ => [NO; 4],
+                    });
+                }
+                Event::Decl { decl, .. } => {
+                    use read::Decl as D;
+                    kinds.push(decl.kind());
+                    let mut block = None;
+                    let mut e = [0u64; 3];
+                    let mut n = 1;
+                    match &decl {
+                        D::Axiom { head, .. } | D::Quot { head, .. } => {
+                            flat.push(head.ty);
+                            e[0] = flat.len() as u64;
+                            e[1] = e[0];
+                        }
+                        D::Defn { head, value, .. }
+                        | D::Thm { head, value, .. }
+                        | D::Opaque { head, value, .. } => {
+                            flat.push(head.ty);
+                            e[0] = flat.len() as u64;
+                            e[1] = e[0];
+                            flat.push(*value);
+                        }
+                        D::ThmBlock { head, block: b, .. } => {
+                            flat.push(head.ty);
+                            e[0] = flat.len() as u64;
+                            e[1] = e[0];
+                            block = Some(*b);
+                        }
+                        D::Inductive(ind) => {
+                            n = (ind.types.len() + ind.ctors.len() + ind.recs.len()) as u32;
+                            for t in &ind.types {
+                                flat.push(t.head.ty);
+                            }
+                            for c in &ind.ctors {
+                                flat.push(c.head.ty);
+                            }
+                            for x in &ind.recs {
+                                flat.push(x.head.ty);
+                                for rule in &x.rules {
+                                    flat.push(rule.rhs);
+                                }
+                            }
+                            e[0] = flat.len() as u64;
+                            for t in &ind.types {
+                                flat.extend(t.all.iter());
+                                flat.extend(t.ctors.iter());
+                            }
+                            for c in &ind.ctors {
+                                flat.push(c.induct);
+                            }
+                            for x in &ind.recs {
+                                flat.extend(x.all.iter());
+                                for rule in &x.rules {
+                                    flat.push(rule.ctor);
+                                }
+                            }
+                            e[1] = flat.len() as u64;
+                        }
+                    }
+                    e[2] = flat.len() as u64;
+                    ends.push(e);
+                    blocks.push(block);
+                    consts.push(consts.last().unwrap() + n);
+                }
+                _ => {}
+            }
+        }
+        let st = m.into_state();
+        let name_decl: Vec<u32> = st
+            .name_canon
+            .iter()
+            .map(|&c| st.canon_decl.get(c as usize).copied().unwrap_or(UNDECLARED))
+            .collect();
+        Ok(Terms { bytes, st, ex, flat, ends, blocks, kinds, consts, name_decl })
+    }
+
+    /// Declarations.
+    pub fn decls(&self) -> usize {
+        self.ends.len()
+    }
+
+    /// MAIN expressions.
+    pub fn exprs(&self) -> usize {
+        self.ex.len()
+    }
+
+    /// The file's bytes.
+    pub fn bytes(&self) -> &'b [u8] {
+        self.bytes
+    }
+
+    /// What MAIN defined.
+    pub fn state(&self) -> &read::State {
+        &self.st
+    }
+
+    /// The declarations that declaration `d`'s records name, into `out`
+    /// (sorted, without duplicates, [`UNDECLARED`] for a name no
+    /// declaration declares): of its sig (`value` false: the types, and
+    /// an inductive's rules and name fields) or of its value (or proof
+    /// block). Returns the literal bits of those records
+    /// ([`LIT_NAT_SIG`], [`LIT_STR_SIG`]; shift them by 2 for the value).
+    pub fn walk(
+        &self,
+        d: u32,
+        value: bool,
+        seen: &mut impl Seen,
+        stack: &mut Vec<u32>,
+        out: &mut Vec<u32>,
+    ) -> Result<u8, read::Failure> {
+        let d = d as usize;
+        let begin = if d == 0 { 0 } else { self.ends[d - 1][2] } as usize;
+        let [e0, e1, e2] = self.ends[d].map(|x| x as usize);
+        let (roots, names, block) = if value {
+            (&self.flat[e1..e2], &[][..], self.blocks[d])
+        } else {
+            (&self.flat[begin..e0], &self.flat[e0..e1], None)
+        };
+        let mut lit = 0u8;
+        out.clear();
+        stack.clear();
+        stack.extend_from_slice(roots);
+        for &n in names {
+            out.push(self.name_decl[n as usize]);
+        }
+        if let Some(b) = block {
+            let nd = &self.name_decl;
+            lit |= block_refs(self.bytes, &self.st, b, |n| out.push(nd[n as usize]), |i| {
+                stack.push(i)
+            })?;
+        }
+        while let Some(e) = stack.pop() {
+            if !seen.mark(e) {
+                continue;
+            }
+            let [n, a, b, c] = self.ex[e as usize];
+            if n == NAT {
+                lit |= LIT_NAT_SIG;
+            } else if n == STR {
+                lit |= LIT_STR_SIG;
+            } else if n != NO {
+                out.push(self.name_decl[n as usize]);
+            }
+            for x in [a, b, c] {
+                if x != NO {
+                    stack.push(x);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        Ok(lit)
+    }
+}
+
+/// The names of every declaration's records, for `carry`'s closure.
+/// Reads MAIN in one thread ([`Terms::read`]); each declaration's terms
+/// are walked in parallel (`threads`, [`Terms::walk`]), proof blocks
+/// included.
+pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
+    let t = Terms::read(bytes)?;
+    let nd = t.decls();
     const CHUNK: usize = 256;
     let jobs = nd.div_ceil(CHUNK);
-    let (ex, flat, ends, blocks, name_decl) = (&ex, &flat, &ends, &blocks, &name_decl);
+    let t = &t;
     // per chunk: (chunk, sig lists, value lists, each (lengths, items),
     // literal bits)
     type Part = (usize, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u8>);
     let parts = par_each(
         threads,
         jobs,
-        || (vec![0u32; nex], 0u32, Vec::<u32>::new(), Vec::<u32>::new()),
-        |(stamp, gen, stack, out): &mut (Vec<u32>, u32, Vec<u32>, Vec<u32>),
-         k,
-         res: &mut Vec<Part>| {
+        || (Stamps::new(t.exprs()), Vec::<u32>::new(), Vec::<u32>::new()),
+        |(seen, stack, out): &mut (Stamps, Vec<u32>, Vec<u32>), k, res: &mut Vec<Part>| {
             let (mut sl, mut si, mut vl, mut vi) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
             let mut lits = Vec::new();
             let lo = k * CHUNK;
             let hi = (lo + CHUNK).min(nd);
             for d in lo..hi {
-                let begin = if d == 0 { 0 } else { ends[d - 1][2] } as usize;
-                let [e0, e1, e2] = ends[d].map(|x| x as usize);
                 let mut lit = 0u8;
-                for (roots, names, block, lens, items, shift) in [
-                    (&flat[begin..e0], &flat[e0..e1], None, &mut sl, &mut si, 0),
-                    (&flat[e1..e2], &[][..], blocks[d], &mut vl, &mut vi, 2),
-                ] {
-                    *gen = gen.wrapping_add(1);
-                    if *gen == 0 {
-                        stamp.iter_mut().for_each(|x| *x = 0);
-                        *gen = 1;
-                    }
-                    out.clear();
-                    stack.clear();
-                    stack.extend_from_slice(roots);
-                    for &n in names {
-                        out.push(name_decl[n as usize]);
-                    }
-                    if let Some(b) = block {
-                        for rec in Block::new(bytes, st, b).without_rule_p() {
-                            let (_, e) = rec?;
-                            let mut root = |x: &Ref| {
-                                if let Ref::Main(i) = x {
-                                    stack.push(*i)
-                                }
-                            };
-                            match &e {
-                                Expr::Const(n, _) => out.push(name_decl[*n as usize]),
-                                Expr::Proj(n, _, x) => {
-                                    out.push(name_decl[*n as usize]);
-                                    root(x)
-                                }
-                                Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
-                                    root(a);
-                                    root(b)
-                                }
-                                Expr::Let(_, a, b, c) => {
-                                    root(a);
-                                    root(b);
-                                    root(c)
-                                }
-                                Expr::Nat(_) => lit |= LIT_NAT_SIG << shift,
-                                Expr::Str(_) => lit |= LIT_STR_SIG << shift,
-                                _ => {}
-                            }
-                        }
-                    }
-                    while let Some(e) = stack.pop() {
-                        let s = &mut stamp[e as usize];
-                        if *s == *gen {
-                            continue;
-                        }
-                        *s = *gen;
-                        let [n, a, b, c] = ex[e as usize];
-                        if n == NAT {
-                            lit |= LIT_NAT_SIG << shift;
-                        } else if n == STR {
-                            lit |= LIT_STR_SIG << shift;
-                        } else if n != NO {
-                            out.push(name_decl[n as usize]);
-                        }
-                        for x in [a, b, c] {
-                            if x != NO {
-                                stack.push(x);
-                            }
-                        }
-                    }
-                    out.sort_unstable();
-                    out.dedup();
+                for (value, lens, items, shift) in
+                    [(false, &mut sl, &mut si, 0), (true, &mut vl, &mut vi, 2)]
+                {
+                    seen.next();
+                    lit |= t.walk(d as u32, value, seen, stack, out)? << shift;
                     lens.push(out.len() as u32);
                     items.extend_from_slice(out);
                 }
@@ -1095,7 +1258,7 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
             start: vec![0],
             items: Vec::new(),
         },
-        kinds,
+        kinds: t.kinds.clone(),
         lits: Vec::with_capacity(nd),
     };
     for (_, sl, si, vl, vi, lits) in parts {
@@ -1110,6 +1273,7 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
     }
     Ok(named)
 }
+
 
 #[cfg(test)]
 mod tests {

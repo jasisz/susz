@@ -3,7 +3,13 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use susz::allow::FileSource;
 use susz::carry::{carry, Allow, Reason, Summary};
+
+/// The allow-lists of S' (`s`) from its file ([`FileSource`]).
+fn allow_of<'a>(s: &'a [u8], p: &susz::kompot::Producer) -> Allow<'a> {
+    Allow::new(Box::leak(Box::new(FileSource::new(s).unwrap())), p)
+}
 use susz::kompot::{self, name, sha256, Binding, Counts, Kompot, Outcome, Part, Producer, Trace};
 use susz::pack::{pack_to_vec, Options};
 use susz::parts::{self, Parts};
@@ -380,13 +386,13 @@ fn unchanged_carries_everything() {
     assert!(k2.outcomes.iter().all(|o| *o == Outcome::Carried));
     // the trap's allow-list, derived from S' and K': the listed reads and
     // closure sig reads beside them
-    let allow = Allow::new(&s, &k2.producer, 2).unwrap();
+    let allow = allow_of(&s, &k2.producer);
     let ds: Vec<u32> = (0..k2.traces.len() as u32).collect();
-    let all = allow.reads_all(&ds, |d| &k2.traces[d as usize], 2);
+    let all = allow.reads_all(&ds, |d| &k2.traces[d as usize], 2).unwrap();
     for (d, (a, b)) in k.traces.iter().zip(&all).enumerate() {
         assert!(a.reads.iter().all(|x| b.contains(x)));
         assert!(b.iter().all(|x| a.reads.contains(x) || x & 3 == 0));
-        assert_eq!(*b, allow.reads(d as u32, &k2.traces[d]));
+        assert_eq!(*b, allow.reads(d as u32, &k2.traces[d]).unwrap());
     }
     // and a carried K' carries again: outcome 5 is accepted, the same
     // traces
@@ -471,7 +477,7 @@ fn renaming_and_reordering() {
         pack(&d, false)
     };
     let (k2, sum, by) = run(&s2);
-    let allow = Allow::new(&s2, &k2.producer, 1).unwrap();
+    let allow = allow_of(&s2, &k2.producer);
     assert_eq!(sum.carried, sum.decls);
     assert_eq!(by.get("v"), Some(&Outcome::ToCheck));
     assert_eq!(sum.fresh, 1);
@@ -495,7 +501,7 @@ fn renaming_and_reordering() {
         Trace::read(ci("A"), Part::Sig),
     ];
     want.sort();
-    assert_eq!(allow.reads(g, &k2.traces[g as usize]), want);
+    assert_eq!(allow.reads(g, &k2.traces[g as usize]).unwrap(), want);
     assert_eq!(k2.traces[g as usize].absent, vec![0]);
     // the new declaration is to check, with an empty trace
     let v = p2.decl_of(ci("v")) as usize;
@@ -1041,11 +1047,11 @@ fn a_producer_without_traces_carries_by_key() {
     assert_eq!(reason(&sum, Reason::Untraced), 8);
     // what the key carried is untraced in K', no reads (the trap derives
     // its Merkle closure), and carries again by key
-    let allow = Allow::new(&s, &k2.producer, 1).unwrap();
+    let allow = allow_of(&s, &k2.producer);
     for (d, (o, t)) in k2.outcomes.iter().zip(&k2.traces).enumerate() {
         if *o == Outcome::Carried {
             assert!(t.untraced && t.reads.is_empty() && t.absent.is_empty());
-            assert!(!allow.reads(d as u32, t).is_empty());
+            assert!(!allow.reads(d as u32, t).unwrap().is_empty());
         }
     }
     let (got3, sum3, _) = carried_of(&s, &k2, &s, &all);
@@ -1084,8 +1090,8 @@ fn two_layers_carry_at_least_what_either_carries() {
     let d = p.decl_of(p.lookup(&parts::name_hash(&dn("g"))).unwrap());
     let t = &k2.traces[d as usize];
     assert!(t.untraced && t.reads.is_empty());
-    let allow = Allow::new(&s, &k2.producer, 1).unwrap();
-    assert!(!allow.reads(d, t).is_empty());
+    let allow = allow_of(&s, &k2.producer);
+    assert!(!allow.reads(d, t).unwrap().is_empty());
     let s2 = with(|d| set(d, "f", D::Def("f", E::Sort(1), c("u"), 1)));
     let (got, _, _) = carried_of(&s, &k, &s2, &all);
     // the trace carries h (hints only), k; the key nothing of f's
@@ -1553,7 +1559,7 @@ fn a_declaration_carried_by_its_key_allows_its_merkle_closure() {
     let t = p.decl_of(ci("t")) as usize;
     let tr = &k2.traces[t];
     assert!(tr.untraced && tr.reads.is_empty());
-    let allow = Allow::new(&s, &k2.producer, 1).unwrap().reads(t as u32, tr);
+    let allow = allow_of(&s, &k2.producer).reads(t as u32, tr).unwrap();
     let has = |n: &str, part: Part| allow.binary_search(&Trace::read(ci(n), part)).is_ok();
     for n in ["g", "f", "I", "A"] {
         assert!(has(n, Part::Sig), "{n}");
@@ -1581,7 +1587,7 @@ fn a_declaration_carried_by_its_key_allows_its_merkle_closure() {
     let p = parts::parts(&s, 1).unwrap();
     let ci = |n: &str| p.lookup(&parts::name_hash(&dn(n))).unwrap();
     let d = p.decl_of(ci("d"));
-    let allow = Allow::new(&s, &k2.producer, 1).unwrap().reads(d, &k2.traces[d as usize]);
+    let allow = allow_of(&s, &k2.producer).reads(d, &k2.traces[d as usize]).unwrap();
     let has = |n: &str, part: Part| allow.binary_search(&Trace::read(ci(n), part)).is_ok();
     assert!(has("o", Part::Sig));
     assert!(!has("o", Part::Value));
@@ -1741,12 +1747,12 @@ fn carry_is_the_same_on_one_thread_and_on_four() {
     assert!(sa.to_check > 0);
     // the allow-lists of every carried declaration, on any number of
     // threads, are the same, and none is empty but an untraced one's
-    let allow = Allow::new(&s2, &a.producer, 3).unwrap();
+    let allow = allow_of(&s2, &a.producer);
     let ds: Vec<u32> = (0..a.outcomes.len() as u32)
         .filter(|&d| a.outcomes[d as usize] == Outcome::Carried)
         .collect();
-    let one = allow.reads_all(&ds, |d| &a.traces[d as usize], 1);
-    assert_eq!(one, allow.reads_all(&ds, |d| &a.traces[d as usize], 4));
+    let one = allow.reads_all(&ds, |d| &a.traces[d as usize], 1).unwrap();
+    assert_eq!(one, allow.reads_all(&ds, |d| &a.traces[d as usize], 4).unwrap());
     assert!(ds
         .iter()
         .zip(&one)
