@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use susz::carry::{carry, Reason, Summary};
+use susz::carry::{carry, Allow, Reason, Summary};
 use susz::kompot::{self, name, sha256, Binding, Counts, Kompot, Outcome, Part, Producer, Trace};
 use susz::pack::{pack_to_vec, Options};
 use susz::parts::{self, Parts};
@@ -373,24 +373,26 @@ fn unchanged_carries_everything() {
     assert_eq!(sum.carried, sum.decls);
     assert_eq!(sum.to_check, 0);
     assert!(not_carried(&by).is_empty());
-    // traces come along and keep their reads, the closure beside them;
-    // every outcome is 5
+    // traces come along with their listed reads only (no closure); every
+    // outcome is 5
     let k = kompot_for(&s, base_traces());
-    for (a, b) in k.traces.iter().zip(&k2.traces) {
-        assert!(a.reads.iter().all(|x| b.reads.contains(x)));
-        assert!(b.reads.iter().all(|x| a.reads.contains(x) || x & 3 == 0));
-        assert_eq!(a.absent, b.absent);
-    }
+    assert_eq!(k2.traces, k.traces);
     assert!(k2.outcomes.iter().all(|o| *o == Outcome::Carried));
-    // and a carried K' carries again: outcome 5 is accepted, and the
-    // closure of a materialized trace is the same closure
+    // the trap's allow-list, derived from S' and K': the listed reads and
+    // closure sig reads beside them
+    let allow = Allow::new(&s, &k2.producer, 2).unwrap();
+    let ds: Vec<u32> = (0..k2.traces.len() as u32).collect();
+    let all = allow.reads_all(&ds, |d| &k2.traces[d as usize], 2);
+    for (d, (a, b)) in k.traces.iter().zip(&all).enumerate() {
+        assert!(a.reads.iter().all(|x| b.contains(x)));
+        assert!(b.iter().all(|x| a.reads.contains(x) || x & 3 == 0));
+        assert_eq!(*b, allow.reads(d as u32, &k2.traces[d]));
+    }
+    // and a carried K' carries again: outcome 5 is accepted, the same
+    // traces
     let (k3, sum) = carry(&s, &k2, &s, 1).unwrap();
     assert_eq!(sum.carried, sum.decls);
     assert_eq!(k3.traces, k2.traces);
-    // without materializing, only the listed reads
-    let (k4, sum4) = susz::carry::carry_with(&s, &k, &s, 1, false).unwrap();
-    assert_eq!(k4.traces, k.traces);
-    assert_eq!(sum4.closure_reads, 0);
 }
 
 #[test]
@@ -469,15 +471,22 @@ fn renaming_and_reordering() {
         pack(&d, false)
     };
     let (k2, sum, by) = run(&s2);
+    let allow = Allow::new(&s2, &k2.producer, 1).unwrap();
     assert_eq!(sum.carried, sum.decls);
     assert_eq!(by.get("v"), Some(&Outcome::ToCheck));
     assert_eq!(sum.fresh, 1);
-    // g's trace, renumbered: f's value and I.mk's sig in S' ids, and its
-    // closure: f and I (named by its value), A (named by f's value), each
-    // by its declaration's first constant
+    // g's trace, renumbered: f's value and I.mk's sig in S' ids; its
+    // allow-list adds its closure: f and I (named by its value), A (named
+    // by f's value), each by its declaration's first constant
     let p2 = parts::parts(&s2, 1).unwrap();
     let ci = |n: &str| p2.lookup(&parts::name_hash(&dn(n))).unwrap();
     let g = p2.decl_of(ci("g"));
+    let mut listed = vec![
+        Trace::read(ci("f"), Part::Value),
+        Trace::read(ci("I.mk"), Part::Sig),
+    ];
+    listed.sort();
+    assert_eq!(k2.traces[g as usize].reads, listed);
     let mut want = vec![
         Trace::read(ci("f"), Part::Value),
         Trace::read(ci("I.mk"), Part::Sig),
@@ -486,7 +495,7 @@ fn renaming_and_reordering() {
         Trace::read(ci("A"), Part::Sig),
     ];
     want.sort();
-    assert_eq!(k2.traces[g as usize].reads, want);
+    assert_eq!(allow.reads(g, &k2.traces[g as usize]), want);
     assert_eq!(k2.traces[g as usize].absent, vec![0]);
     // the new declaration is to check, with an empty trace
     let v = p2.decl_of(ci("v")) as usize;
@@ -1030,11 +1039,13 @@ fn a_producer_without_traces_carries_by_key() {
     assert_eq!(sum.carried_static, 4);
     assert_eq!(sum.static_alone, 4);
     assert_eq!(reason(&sum, Reason::Untraced), 8);
-    // what the key carried is untraced in K', with its Merkle closure
-    // listed, and carries again by key
-    for (o, t) in k2.outcomes.iter().zip(&k2.traces) {
+    // what the key carried is untraced in K', no reads (the trap derives
+    // its Merkle closure), and carries again by key
+    let allow = Allow::new(&s, &k2.producer, 1).unwrap();
+    for (d, (o, t)) in k2.outcomes.iter().zip(&k2.traces).enumerate() {
         if *o == Outcome::Carried {
-            assert!(t.untraced && !t.reads.is_empty() && t.absent.is_empty());
+            assert!(t.untraced && t.reads.is_empty() && t.absent.is_empty());
+            assert!(!allow.reads(d as u32, t).is_empty());
         }
     }
     let (got3, sum3, _) = carried_of(&s, &k2, &s, &all);
@@ -1068,10 +1079,13 @@ fn two_layers_carry_at_least_what_either_carries() {
     assert_eq!(sum.carried_static, 1);
     assert_eq!(reason(&sum, Reason::Uncarryable), 1);
     assert_eq!(reason(&sum, Reason::Recheck), 1);
-    // the key carried g: untraced in K', with its Merkle closure
+    // the key carried g: untraced in K', its Merkle closure derived
     let p = parts::parts(&s, 1).unwrap();
     let d = p.decl_of(p.lookup(&parts::name_hash(&dn("g"))).unwrap());
-    assert!(k2.traces[d as usize].untraced && !k2.traces[d as usize].reads.is_empty());
+    let t = &k2.traces[d as usize];
+    assert!(t.untraced && t.reads.is_empty());
+    let allow = Allow::new(&s, &k2.producer, 1).unwrap();
+    assert!(!allow.reads(d, t).is_empty());
     let s2 = with(|d| set(d, "f", D::Def("f", E::Sort(1), c("u"), 1)));
     let (got, _, _) = carried_of(&s, &k, &s2, &all);
     // the trace carries h (hints only), k; the key nothing of f's
@@ -1525,20 +1539,22 @@ fn the_absent_side_of_the_table() {
 }
 
 #[test]
-fn a_declaration_carried_by_its_key_lists_its_merkle_closure() {
-    // t's key reaches g (value: f, I.mk), f (value: A), I, A: K' lists
-    // their sigs, and the values and hints of the definitions and of t;
-    // d names opaque o: o's sig, not its value
+fn a_declaration_carried_by_its_key_allows_its_merkle_closure() {
+    // t's key reaches g (value: f, I.mk), f (value: A), I, A: its
+    // allow-list holds their sigs, and the values and hints of the
+    // definitions and of t; d names opaque o: o's sig, not its value. K'
+    // lists none of it: the reader of the sample derives it
     let s = pack(&base(), false);
     let k = untraced_for(&s);
     let (_, sum, k2) = carried_static(&s, &k, &s, &["t"]);
-    assert!(sum.key_reads > 0);
+    assert_eq!(sum.listed_reads, 0);
     let p = parts::parts(&s, 1).unwrap();
     let ci = |n: &str| p.lookup(&parts::name_hash(&dn(n))).unwrap();
     let t = p.decl_of(ci("t")) as usize;
     let tr = &k2.traces[t];
-    assert!(tr.untraced);
-    let has = |n: &str, part: Part| tr.reads.binary_search(&Trace::read(ci(n), part)).is_ok();
+    assert!(tr.untraced && tr.reads.is_empty());
+    let allow = Allow::new(&s, &k2.producer, 1).unwrap().reads(t as u32, tr);
+    let has = |n: &str, part: Part| allow.binary_search(&Trace::read(ci(n), part)).is_ok();
     for n in ["g", "f", "I", "A"] {
         assert!(has(n, Part::Sig), "{n}");
     }
@@ -1564,8 +1580,9 @@ fn a_declaration_carried_by_its_key_lists_its_merkle_closure() {
     let (_, _, k2) = carried_static(&s, &untraced_for(&s), &s, &["d"]);
     let p = parts::parts(&s, 1).unwrap();
     let ci = |n: &str| p.lookup(&parts::name_hash(&dn(n))).unwrap();
-    let tr = &k2.traces[p.decl_of(ci("d")) as usize];
-    let has = |n: &str, part: Part| tr.reads.binary_search(&Trace::read(ci(n), part)).is_ok();
+    let d = p.decl_of(ci("d"));
+    let allow = Allow::new(&s, &k2.producer, 1).unwrap().reads(d, &k2.traces[d as usize]);
+    let has = |n: &str, part: Part| allow.binary_search(&Trace::read(ci(n), part)).is_ok();
     assert!(has("o", Part::Sig));
     assert!(!has("o", Part::Value));
     assert!(!has("B", Part::Sig));
@@ -1715,11 +1732,23 @@ fn carry_is_the_same_on_one_thread_and_on_four() {
                 x.carried_static,
             ),
             (x.static_alone, x.no_key, x.decls_new, x.to_check, x.fresh),
-            (x.listed_reads, x.closure_reads, x.key_reads),
+            x.listed_reads,
         )
     };
     assert_eq!(counts(&sa), counts(&sb));
     // both layers and both outcomes were used
     assert!(sa.carried_trace > 0 && sa.carried_static > 0);
-    assert!(sa.to_check > 0 && sa.key_reads > 0);
+    assert!(sa.to_check > 0);
+    // the allow-lists of every carried declaration, on any number of
+    // threads, are the same, and none is empty but an untraced one's
+    let allow = Allow::new(&s2, &a.producer, 3).unwrap();
+    let ds: Vec<u32> = (0..a.outcomes.len() as u32)
+        .filter(|&d| a.outcomes[d as usize] == Outcome::Carried)
+        .collect();
+    let one = allow.reads_all(&ds, |d| &a.traces[d as usize], 1);
+    assert_eq!(one, allow.reads_all(&ds, |d| &a.traces[d as usize], 4));
+    assert!(ds
+        .iter()
+        .zip(&one)
+        .any(|(&d, r)| a.traces[d as usize].untraced && !r.is_empty()));
 }

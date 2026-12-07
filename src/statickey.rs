@@ -246,54 +246,16 @@ pub fn keys(p: &Parts, n: &Named) -> Keys {
 /// declarations it hashes, whatever the order they are hashed in.
 pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
     let nd = p.decls();
-    let decl_of = |nm: &[Component]| {
-        p.lookup(&parts::name_hash(nm))
-            .map_or(UNDECLARED, |c| p.decl_of(c))
-    };
-    let implied_decl: Vec<u32> = IMPLIED.iter().map(|x| decl_of(&name(x))).collect();
-    let decls_of = |names: &[Vec<Component>]| {
-        let mut v: Vec<u32> = names
-            .iter()
-            .map(|n| decl_of(n))
-            .filter(|&d| d != UNDECLARED)
-            .collect();
-        v.sort_unstable();
-        v
-    };
-    let nat =
-        |ops: &[&str]| -> Vec<Vec<Component>> { ops.iter().map(|op| name(&["Nat", op])).collect() };
-    let nat_ops = decls_of(&nat(NAT_OPS));
-    let nat_decs = decls_of(&nat(NAT_DECISIONS));
-    let nat_ctors = decls_of(&nat(NAT_CTORS));
-    let str_ctors = decls_of(&STR_CTORS.iter().map(|n| name(n)).collect::<Vec<_>>());
-    let tag = tag();
-    // per declaration: its implied names, value included and of the sig
-    // names' records only
-    let sets: Vec<(u32, u32)> = parts::par_map(threads, nd, |d| {
-        let d = d as u32;
-        let kind = n.kinds[d as usize];
-        let lits = n.lits[d as usize];
-        let (sig, val) = (n.sig.get(d), n.val.get(d));
-        let any =
-            |l: &[u32], t: &[u32]| !t.is_empty() && l.iter().any(|x| t.binary_search(x).is_ok());
-        let of = |l: &[u32]| Named3 {
-            nat_op: any(l, &nat_ops),
-            nat_dec: any(l, &nat_decs),
-            nat_ctor: any(l, &nat_ctors),
-            str_ctor: any(l, &str_ctors),
-        };
-        let (ns, nv) = (of(sig), of(val));
-        let both = Named3 {
-            nat_op: ns.nat_op || nv.nat_op,
-            nat_dec: ns.nat_dec || nv.nat_dec,
-            nat_ctor: ns.nat_ctor || nv.nat_ctor,
-            str_ctor: ns.str_ctor || nv.str_ctor,
-        };
-        (
-            implied_set(lits, both, kind, true),
-            implied_set(lits, ns, kind, false),
-        )
-    });
+    let Implied {
+        implied,
+        implied_sig,
+        implied_decl,
+    } = implied(p, n, threads);
+    let sets: Vec<(u32, u32)> = implied
+        .iter()
+        .zip(&implied_sig)
+        .map(|(&a, &b)| (a, b))
+        .collect();
     // heights in a segment ([`by_levels`]): what a key reads is declared
     // before it, so one pass
     let mut height = vec![0u32; nd];
@@ -327,7 +289,7 @@ pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
             kinds: &n.kinds,
             implied_decl: &implied_decl,
         };
-        let (sets, view, tag) = (&sets, &view, &tag);
+        let (sets, view, tag) = (&sets, &view, &tag());
         by_levels(threads, &height, Vec::new, |deps, d| {
             let (full_set, sig_set) = sets[d];
             let d = d as u32;
@@ -348,6 +310,75 @@ pub fn keys_threads(p: &Parts, n: &Named, threads: usize) -> Keys {
     Keys {
         key: key.into_vec(),
         sig_key: sig_key.into_vec(),
+        implied,
+        implied_sig,
+        implied_decl,
+    }
+}
+
+/// Every declaration's implied names ([`IMPLIED`] by bit), of its records
+/// and of the records of its sig names only, and the declaration that
+/// declares each implied name: the part of [`Keys`] that is not hashed,
+/// all a Merkle closure needs (section 7.1).
+#[derive(Debug, Clone, Default)]
+pub struct Implied {
+    pub implied: Vec<u32>,
+    pub implied_sig: Vec<u32>,
+    pub implied_decl: Vec<u32>,
+}
+
+/// [`Implied`] of a file, each declaration's from its own records, on
+/// `threads` threads.
+pub fn implied(p: &Parts, n: &Named, threads: usize) -> Implied {
+    let nd = p.decls();
+    let decl_of = |nm: &[Component]| {
+        p.lookup(&parts::name_hash(nm))
+            .map_or(UNDECLARED, |c| p.decl_of(c))
+    };
+    let implied_decl: Vec<u32> = IMPLIED.iter().map(|x| decl_of(&name(x))).collect();
+    let decls_of = |names: &[Vec<Component>]| {
+        let mut v: Vec<u32> = names
+            .iter()
+            .map(|n| decl_of(n))
+            .filter(|&d| d != UNDECLARED)
+            .collect();
+        v.sort_unstable();
+        v
+    };
+    let nat =
+        |ops: &[&str]| -> Vec<Vec<Component>> { ops.iter().map(|op| name(&["Nat", op])).collect() };
+    let nat_ops = decls_of(&nat(NAT_OPS));
+    let nat_decs = decls_of(&nat(NAT_DECISIONS));
+    let nat_ctors = decls_of(&nat(NAT_CTORS));
+    let str_ctors = decls_of(&STR_CTORS.iter().map(|n| name(n)).collect::<Vec<_>>());
+    // per declaration: its implied names, value included and of the sig
+    // names' records only
+    let sets: Vec<(u32, u32)> = parts::par_map(threads, nd, |d| {
+        let d = d as u32;
+        let kind = n.kinds[d as usize];
+        let lits = n.lits[d as usize];
+        let (sig, val) = (n.sig.get(d), n.val.get(d));
+        let any =
+            |l: &[u32], t: &[u32]| !t.is_empty() && l.iter().any(|x| t.binary_search(x).is_ok());
+        let of = |l: &[u32]| Named3 {
+            nat_op: any(l, &nat_ops),
+            nat_dec: any(l, &nat_decs),
+            nat_ctor: any(l, &nat_ctors),
+            str_ctor: any(l, &str_ctors),
+        };
+        let (ns, nv) = (of(sig), of(val));
+        let both = Named3 {
+            nat_op: ns.nat_op || nv.nat_op,
+            nat_dec: ns.nat_dec || nv.nat_dec,
+            nat_ctor: ns.nat_ctor || nv.nat_ctor,
+            str_ctor: ns.str_ctor || nv.str_ctor,
+        };
+        (
+            implied_set(lits, both, kind, true),
+            implied_set(lits, ns, kind, false),
+        )
+    });
+    Implied {
         implied: sets.iter().map(|s| s.0).collect(),
         implied_sig: sets.iter().map(|s| s.1).collect(),
         implied_decl,

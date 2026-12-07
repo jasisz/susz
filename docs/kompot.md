@@ -6,7 +6,8 @@ Pestka (`--brew`, `--drink`). How it got here: Draft 8 kept
 only what carrying needs: COSTS, scheduling by cost and strategy hints
 were measured and dropped (section 10). Draft 9: a kernel no longer
 records `sig` reads; `carry` derives them as a closure over the terms a
-check can hold (section 6.1), and writes them into K' for the trap.
+check can hold (section 6.1); since 2026-12-07 the reader of a sample
+derives them for the trap, and K' holds only the listed reads.
 Draft 10: carrying has two layers. A declaration carries by its trace, as
 in draft 9, or else by its **static key** (section 7.2), a Merkle hash of
 everything its records reach, values included. The static key is the
@@ -14,8 +15,9 @@ floor: Kompot carries at least what the key alone carries on every pair,
 and carries for a producer that writes no traces at all. The traces are
 on top: after an edit to a proof they carry orders of magnitude more
 (section 10). Draft 10 after review: files are pinned for a run (rule 1),
-a declaration carried by its key lists its Merkle closure so the sample
-traps it too (sections 7.1, 7.3), the static layer is used only for a
+a declaration carried by its key is trapped over its Merkle closure when
+sampled, as one carried by its trace over its closure, both derived by the
+reader of the sample (sections 7.1, 7.3), the static layer is used only for a
 producer whose built-ins the key knows, and held `Nat.zero`, `Nat.succ`
 and `String.ofList` are triggers (section 7.2).
 
@@ -338,11 +340,13 @@ of it, whatever the outcome.
 
 **Untraced** (bit 2). The record has no trace: its absent list MUST be
 empty (class `flags`). Only the static key can carry the declaration.
-`carry` sets it on the declarations the static key carried, and lists
-their Merkle closure as reads (section 7.1): what the trap of a sample
-makes visible (section 7.3), never a trace a later `carry` uses. A
-producer that writes no traces sets it on every record, with no reads
-(and sets no other flag), and its files carry by the static key alone.
+`carry` sets it on the declarations the static key carried, with no
+reads; the trap of a sample makes their Merkle closure visible, derived
+by the reader of the sample (sections 7.1, 7.3). A reader ignores reads
+an untraced record lists (an older `carry` listed the closure there):
+they are never a trace a later `carry` uses. A producer that writes no
+traces sets it on every record, with no reads (and sets no other flag),
+and its files carry by the static key alone.
 
 Uncarryable concerns the trace only: the static key does not depend on
 what a check did, so it does not stop it. Recheck stops both layers.
@@ -461,20 +465,33 @@ alone would carry, and every declaration draft 9's traces would carry.
 `carry` writes K' bound to S' with `carried-from` = S's hash, PRODUCER
 copied from K, outcome 5 for carried declarations and 6 for the others.
 A trace carried by the trace layer is D's listed reads and absences,
-renumbered to S' ids by name, and its closure materialized: a `sig` read
-of the first constant of every declaration of S' that declares a name of
-C(D), but D' itself. The trap of a check with K' makes exactly those
-constants visible (section 8.2), and carrying K' again derives the same
-closure. A declaration carried by its static key gets a record with the
-untraced flag and its **Merkle closure** materialized: every declaration
-of S' its key reaches (section 7.2: the names of the records, of the sig
-names only through an opaque's sig key, and the declarations of the
-implied names), but D' itself, by a `sig` read of its first constant;
-and of D' and of every declaration reached by its key, not by a sig key,
-a `value` and a `hints` read of each constant (empty parts included: the
-key covers them, and a kernel may open them, as Gruszka opens a
-recursor's). Carrying K' again carries it by its key alone, with the
-same closure. The other traces are empty; flags are 0.
+renumbered to S' ids by name; carrying K' again derives the same closure
+from them. A declaration carried by its static key gets a record with the
+untraced flag and no reads; carrying K' again carries it by its key
+alone. The other traces are empty; flags are 0.
+
+The closures are not written into K': the **allow-list** of a carried
+declaration D' of S', what the trap of a sample makes visible (sections
+7.3, 8.2), is derived from S' and K' by the reader of the sample (susz:
+`carry::Allow`, the one implementation both kernels use):
+
+- carried by its trace: the listed reads of its record, and its closure,
+  C(D) of section 6.1 taken in S' with those reads: a `sig` read of the
+  first constant of every declaration of S' before D' that declares a
+  name of it, but D' itself. Since every such `sig`, and every value read,
+  is equal in S and S' (conditions 3 and 5), it is the closure `carry`
+  compared.
+- carried by its static key (untraced): its **Merkle closure**: every
+  declaration of S' its key reaches (section 7.2: the names of the
+  records, of the sig names only through an opaque's sig key, and the
+  declarations of the implied names), but D' itself, by a `sig` read of
+  its first constant; and of D' and of every declaration reached by its
+  key, not by a sig key, a `value` and a `hints` read of each constant
+  (empty parts included: the key covers them, and a kernel may open them,
+  as Gruszka opens a recursor's).
+
+It needs S''s parts and the names of its records, which a check with K'
+builds once, and only when its sample is not empty.
 
 `carry` pins S and S' (rule 1) before it reads them and verifies the
 pins before it writes K'.
@@ -591,9 +608,11 @@ The kernel refuses K' unless it is bound to S' and PRODUCER's `build`,
 `settings`, `flags` and `builtins` equal its own. It loads S' whole,
 checks every declaration with outcome 6, and checks a
 random sample of the carried ones (1 %, at least 20; the seed is
-printed), with the trap of section 8.2 on: one carried by its trace with
-its trace, one carried by its static key (untraced) with its Merkle
-closure. If any of those is not accepted, or the trap fires, the run
+printed; a sample of 0 checks none and derives nothing), with the trap
+of section 8.2 on: each with its allow-list (section 7.1), which the
+kernel derives from S' and K' before the check: one carried by its trace
+with its listed reads and its closure, one carried by its static key
+(untraced) with its Merkle closure. If any of those is not accepted, or the trap fires, the run
 fails, writes no Kompot file, and tells the user to run a full check. A
 sample is an audit, not the guarantee. Before it reports, it verifies its
 pins (rule 1).
@@ -615,16 +634,17 @@ included) for the rest.
 2. **Empirical tests**, before traces are used on a corpus:
    - trap test: check D with every read outside its carried trace made
      to fail (a value or hints outside it traps, a constant outside it is
-     invisible); D MUST be accepted again. Its trace here is the carried
-     one, closure materialized (section 7.1): a `sig` read of one
+     invisible); D MUST be accepted again. What it allows is the carried
+     trace's allow-list, its closure derived by the reader of the sample
+     (section 7.1): a `sig` read of one
      constant of a declaration makes the whole declaration visible (a
      block's members share their `sig`), and only listed `value` and
      `hints` reads may be opened. A built-in the trap hides fails the
      trap; it is not recorded as absent. The trap tests the path of the
      new check, which can differ from the first; a failure is still a
      failure.
-   - mutation tests: for parts in and out of D's carried trace (closure
-     materialized), a mutated S' with only that part changed MUST make D
+   - mutation tests: for parts in and out of D's carried allow-list
+     (closure derived as for the trap), a mutated S' with only that part changed MUST make D
      uncarried exactly when the part is in the trace. They test `carry` against the traces, not whether the
      traces are complete; only the trap tests that.
    - static key tests: on a kernel's K of S, every constant a trace of an
@@ -654,7 +674,10 @@ it costs more than a plain run where declarations share work (section
 from `--brew`. A kernel that cannot write traces has neither option.
 
 A declaration carried by its static key is sampled with the trap, over
-its Merkle closure (section 7.1).
+its Merkle closure; one carried by its trace over its listed reads and
+closure. Both are derived by the reader of the sample, the kernel, with
+susz's `carry::Allow` (section 7.1), once per check and only when the
+sample is not empty; `--kompot-sample 0` samples nothing.
 
 Gruszka has both options in every build: its checker is compiled twice,
 as two crates, and a plain run uses the one whose tracer does nothing, so
@@ -728,7 +751,8 @@ Draft 9, signature reads by closure (2026-12-05, Gruszka 0eaf028, susz
 read but the built-ins found; `carry` derives the rest. Carried is
 against the draft 8 traces, which listed every `sig` read; K is the brewed
 file, K' the carried one with its closure written, and without it
-(`--no-closure`, for comparison only):
+(`--no-closure` then, for comparison; the default since 2026-12-07,
+section 10 at the end):
 
 | slice | carried, draft 8 | carried, draft 9 | K | K' | K' without closure |
 | --- | --- | --- | --- | --- | --- |
@@ -875,3 +899,36 @@ workers, check with K'):
 
 Every run accepted. The heavy declaration of ch40261 and kmgen carries
 now; how much of the full pair's 11.9 % this recovers is not measured.
+
+**Closures out of K' (2026-12-07; susz exp/kernel-parts, Gruszka and
+Pestka exp/sample-closure).** `carry` no longer writes closures into K'
+(`--no-closure` is gone): a trace carried by the trace layer keeps its
+listed reads, one carried by the static key an empty untraced record.
+`Cx::one` derives C(D) itself on the next carry, and the closure reads
+were only the trap's allow-list. The kernel that samples derives the
+allow-lists (section 7.1, `carry::Allow`, one implementation for both
+kernels) from S''s parts and the names of its records, once per check
+and only when the sample is not empty (`--kompot-sample 0` builds
+nothing). Against the closures an older `carry` (8c828a8) wrote: the
+derived allow-list is equal for every carried declaration on the six
+pairs (lcomm, max3, u52, ch40261, kmgen, j3syl; K brewed by Gruszka and by
+Pestka; by trace, and with `--static-only` by the Merkle closure, 24 runs)
+and on Mathlib (702,040 declarations, 149 million reads). Every carried
+declaration in the sample: accepted by both kernels; one listed value
+read dropped from K' makes the run fail (Gruszka: the trap, exit 3;
+Pestka: a declaration not accepted under the trap, exit 2, where some
+drops let its check go on without the value for over a minute).
+
+Gruszka, 8 workers, interleaved, two rounds (before: closures in K'):
+
+| | K' | carry | check with K' (sample) |
+| --- | --- | --- | --- |
+| Mathlib, before | 173.6 MB | 9.4 s, 7.81 GB | 2.8 s, 2.68 GB (7,020) |
+| Mathlib, after | 51.6 MB | 8.7 s, 7.79 GB | 7.6 s, 3.98 GB (7,020) |
+| j3syl, before | 12.1 MB | 0.49 s, 0.49 GB | 0.6–1.3 s, 0.66–1.07 GB (1,348) |
+| j3syl, after | 7.1 MB | 0.47 s, 0.48 GB | 0.8–1.5 s, 0.76–1.13 GB (1,348) |
+
+K' is K's size again (Mathlib 51.6 MB, j3syl 7.09 MB against 7.17 MB
+for K). The price is in the check with K': building S''s parts and names
+takes 5.2 s and 1.3 GB on Mathlib (0.17 s on j3syl), where the check
+itself takes 2.8 s.
