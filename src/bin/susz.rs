@@ -77,9 +77,9 @@ written (exit 2). It
 exits 0 written, 1 K malformed or not bound to S, or S or S2 malformed,
 2 declined, unreadable or I/O.
 
-kompot parts hashes each constant's parts (sig, value, hints) and prints
-their count, a SHA-256 over them all and the time; the same for any
---threads.";
+kompot parts hashes each constant's name and parts (sig, value, hints)
+and prints their count, a SHA-256 over them all and the time; the same for
+any --threads. carry and parts use all cores unless --threads N is given.";
 
 extern "C" {
     fn _exit(code: i32) -> !;

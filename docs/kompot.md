@@ -1,7 +1,7 @@
 # Kompot (version 1)
 
 Status: version 1, 2026-12-06, of a file whose header has major 0.
-Implemented in susz (`susz::kompot`, `susz kompot carry`), Gruszka and
+Implemented in susz 0.6.0 (`susz::kompot`, `susz kompot carry`), Gruszka and
 Pestka (`--brew`, `--drink`). How it got here: Draft 8 kept
 only what carrying needs: COSTS, scheduling by cost and strategy hints
 were measured and dropped (section 10). Draft 9: a kernel no longer
@@ -539,9 +539,10 @@ the check of a quotient declaration, which the key never carries (and is
 declared with `Eq`). A held constant a kernel recognizes by name and
 turns into a literal (a Nat operation or decision, `Nat.zero`,
 `Nat.succ`, `String.ofList`) is a trigger: the literal's names are made
-up. A new kernel that makes up another name MUST add a row; the table is
-hashed into every key (the **tag**), so a new table gives new keys and
-carries nothing across.
+up. A new kernel that makes up another name MUST add a row; each row's
+trigger label and the implied names it makes up are hashed into every key
+(the **tag**, below), so a new table gives new keys and carries nothing
+across.
 
 **Bound to the kernels.** `carry` uses the static layer only when every
 name of PRODUCER's `builtins` is one the table knows: a name it makes up
@@ -554,7 +555,10 @@ key. (A producer with implicit built-ins lists section 3.1's names, all
 of which the table knows.)
 
 **Definition.** The tag is SHA-256 of the version line `susz kompot static
-key 0` and the table above, row by row. For a declaration D of a file, in
+key 0` and, row by row, each trigger's label with the implied names it
+makes up. The names a trigger stands for (`NAT_OPS`, `NAT_DECISIONS`,
+`NAT_CTORS`, `STR_CTORS` in `statickey.rs`) are not hashed: changing them
+needs a new version line. For a declaration D of a file, in
 file order:
 
 - `own(D)`: for each constant of D in record order, the node hashes (9.3)

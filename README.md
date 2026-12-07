@@ -39,12 +39,12 @@ reader that checks the structure, and a command-line tool.
 
 ```sh
 cargo install susz
-cargo install susz --features mmap   # verify and unpack map the file
+cargo install susz --features mmap   # Susz inputs are mapped, not read
 ```
 
 Or the latest from this repository: `cargo install --git https://github.com/jasisz/susz`.
 
-The crate's version is not the format's. Every release so far, 0.5 included, writes and reads Susz 1 ([docs/spec.md](docs/spec.md)), so files packed by any of them read with any other, except that a reader declines a file with a must-understand section newer than itself (FLAGS before 0.4, NOREFL before 0.5). 0.2.0 changed only the library's `digest` API; 0.2.1 adds `digest --kernel` (spec 9.4); 0.2.2 converts big Nat literals with dashu-int instead of malachite (LGPL), with the same bytes, and packs `mdata` without `data` (spec 9.1). 0.3.0 adds `susz::pack::Packer`, which packs records handed over one at a time, without ndjson, into the same bytes. 0.4.0 packs and reads lean4export 3.2 exports with the inductive flags of the kernel renovation ([lean4#16595](https://github.com/leanprover/lean4/pull/16595)) under the 2026-11-24 revision of the spec (flagged blocks of kind 7 and the must-understand FLAGS section); the API gains `format::IndFlags`, `pack::IndType::flags`, `read::IndType::flags`, `read::Inductive::flagged`, `digest::IndType::flags` and `read::Class::FlagsSection`. Files from 3.1 exports come out byte for byte as before. 0.5.0 packs and reads exports without `isReflexive` (Lean after lean4#16595) under the second 2026-11-24 revision (Appendix D: kind 8 and the must-understand NOREFL section); `is_reflexive` becomes `Option<bool>` in `pack::IndType`, `read::IndType` and `digest::IndType`, and the API gains `format::SEC_NOREFL` and `read::Inductive::reflexive`. Files from exports that carry `isReflexive` come out byte for byte as before. 0.5.1 packs mathlib about 25% faster on all cores (the names are computed beside the walk back), with the same bytes.
+The crate's version is not the format's. Every release so far, 0.6 included, writes and reads Susz 1 ([docs/spec.md](docs/spec.md)), so files packed by any of them read with any other, except that a reader declines a file with a must-understand section newer than itself (FLAGS before 0.4, NOREFL before 0.5). 0.2.0 changed only the library's `digest` API; 0.2.1 adds `digest --kernel` (spec 9.4); 0.2.2 converts big Nat literals with dashu-int instead of malachite (LGPL), with the same bytes, and packs `mdata` without `data` (spec 9.1). 0.3.0 adds `susz::pack::Packer`, which packs records handed over one at a time, without ndjson, into the same bytes. 0.4.0 packs and reads lean4export 3.2 exports with the inductive flags of the kernel renovation ([lean4#16595](https://github.com/leanprover/lean4/pull/16595)) under the 2026-11-24 revision of the spec (flagged blocks of kind 7 and the must-understand FLAGS section); the API gains `format::IndFlags`, `pack::IndType::flags`, `read::IndType::flags`, `read::Inductive::flagged`, `digest::IndType::flags` and `read::Class::FlagsSection`. Files from 3.1 exports come out byte for byte as before. 0.5.0 packs and reads exports without `isReflexive` (Lean after lean4#16595) under the second 2026-11-24 revision (Appendix D: kind 8 and the must-understand NOREFL section); `is_reflexive` becomes `Option<bool>` in `pack::IndType`, `read::IndType` and `digest::IndType`, and the API gains `format::SEC_NOREFL` and `read::Inductive::reflexive`. Files from exports that carry `isReflexive` come out byte for byte as before. 0.5.1 packs mathlib about 25% faster on all cores (the names are computed beside the walk back), with the same bytes. 0.6.0 adds Kompot ([docs/kompot.md](docs/kompot.md), below): `susz kompot show`, `carry` and `parts`, and the modules `kompot`, `carry`, `allow`, `parts` and `statickey`; the Susz format and the bytes `pack` writes are unchanged.
 
 ## Usage
 
@@ -52,10 +52,13 @@ The crate's version is not the format's. Every release so far, 0.5 included, wri
 susz pack IN.ndjson OUT.susz [--no-index] [--threads N]
 susz verify FILE.susz [--index]
 susz unpack FILE.susz OUT.ndjson|-
-susz slice IN.susz OUT.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--no-index] [--threads N]
-susz axioms FILE.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--all] [--threads N]
+susz slice IN.susz OUT.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--no-index] [--threads N] [--quiet]
+susz axioms FILE.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--all] [--threads N] [--quiet]
 susz digest FILE [--each] [--kernel]
 susz digest A B [--kernel]
+susz kompot show FILE.kompot [FILE.susz] [--top N] [--sha256]
+susz kompot carry S.susz K.kompot S2.susz K2.kompot [--threads N] [--static-only]
+susz kompot parts FILE.susz [--threads N]
 ```
 
 `pack` converts an export. It uses all cores unless `--threads N` says how
@@ -232,6 +235,41 @@ declaration. On the M2 Pro, one thread:
 and 0.35 s). The ndjson goes at about 320 MB/s, so the 61.6 GB of the
 Riemann hypothesis export should take some 3 to 4 minutes (not measured).
 
+### Kompot: checking again after a small change
+
+A Kompot file (`.kompot`, [docs/kompot.md](docs/kompot.md)) is what one
+kernel build learned while it checked one Susz file: each declaration's
+outcome and which parts of other constants its check read. `susz kompot
+carry` uses it to tell which declarations of a new export need no new
+check, so the kernel checks only what changed and a random sample of the
+rest. Gruszka and Pestka write and read such files (`--brew`, `--drink`):
+
+```sh
+gruszka --brew old.kompot old.susz                         # a full check that also writes old.kompot
+susz kompot carry old.susz old.kompot new.susz new.kompot  # which declarations carry over
+gruszka --drink new.kompot new.susz                        # checks the rest, and a sample of what carried
+```
+
+`kompot carry` reads both Susz files with every structural check and
+writes K2, bound to S2. A declaration carries when its own content and
+every part it read are unchanged (by its trace), or else when its static
+key, a hash of its content and of everything it depends on, is unchanged
+(section 7). It prints how many declarations carried and, for the others,
+why not. Both Susz files are pinned (identity, times and SHA-256) before
+they are read and checked again before K2 is written; if either changed,
+nothing is written. It uses all cores unless `--threads N` is given.
+`--static-only` carries by the static key alone, for testing. A Kompot file is only valid with the kernel build that wrote it
+and the Susz file it is bound to: the kernel refuses a file another build
+or other settings wrote.
+
+`kompot show` prints what a Kompot file holds: its binding, the build
+that wrote it, the outcomes by kind and the declarations that read the
+most (`--top N`, with their names when the Susz file is given). Given the
+Susz file, it checks only that the counts match; `--sha256` also hashes
+the file and checks it against the binding, the only check that the
+Kompot file belongs to it. `kompot parts` hashes each constant's name and
+parts and prints one SHA-256 over them, for testing.
+
 ## Exit codes
 
 | command | 0 | 1 | 2 |
@@ -242,6 +280,9 @@ Riemann hypothesis export should take some 3 to 4 minutes (not measured).
 | `slice` | written | the input is rejected, a root names no declaration, or no declaration matches | needs a newer reader, I/O, a limit, or a bug |
 | `axioms` | listed | the input is rejected, a root names no declaration, or no declaration matches | needs a newer reader, or unreadable |
 | `digest` | printed, or the two are the same | the two differ | a file is malformed, not a valid export, needs a newer reader, unreadable, or I/O |
+| `kompot show` | shown | the Kompot file is malformed, or the Susz file given is malformed or does not match it (counts; with `--sha256`, the hash) | a file needs a newer reader, unreadable, or I/O |
+| `kompot carry` | written | K is malformed or not bound to S, or S or S2 is malformed or cannot be read by this version | K needs a newer reader, a Susz file changed during the carry, unreadable, or I/O |
+| `kompot parts` | printed | the Susz file is malformed or cannot be read by this version | unreadable |
 
 A panic counts as a bug: exit 2, and the partial output is removed.
 
@@ -379,6 +420,18 @@ The whole program is [examples/pack_records.rs](examples/pack_records.rs):
 decimal (`nat_decimal`) or as little-endian bytes (`nat_le`), whichever the
 producer holds. [susz-olean](https://github.com/jasisz/susz-olean) packs
 `.olean` files this way.
+
+### Kompot
+
+`susz::kompot` reads and writes Kompot files (`Kompot::read`,
+`Kompot::to_bytes`) and pins files for a run (`kompot::Pin`,
+`kompot::pin_executable`). `susz::carry::carry` carries a Kompot file to a
+new export, as `susz kompot carry` does. `susz::allow::Allow` derives the
+allow-lists of a sample, the parts each sampled declaration may read; both
+kernels use it. `susz::parts` and `susz::statickey` compute the parts and
+the static keys `carry` compares. The format and the rules a kernel
+follows are in [docs/kompot.md](docs/kompot.md); section 9 is for kernel
+authors.
 
 ### Memory-mapped files
 
