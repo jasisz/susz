@@ -73,6 +73,9 @@ pub mod tag {
     pub const NAT_LE: u8 = 0x2d;
 }
 
+/// What a binder name hashes as in the parts' encoding ([`Enc::for_parts`]).
+const NAMELESS: Node = [0; 16];
+
 /// Which digest: the exact one (spec 9.3), or the kernel's view of the
 /// declarations (spec 9.4).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -135,6 +138,10 @@ pub struct Enc {
     /// Nat literals hashed by their little-endian digits ([`Enc::nat_le`])
     /// instead of their decimal: not the digest, but the same equality.
     nat_le: bool,
+    /// Binder names (`forallE`, `lam`, `letE`) hashed as sixteen zero
+    /// bytes: no kernel reads them, so they do not change a verdict
+    /// (Kompot section 5). Binder info stays.
+    nameless: bool,
 }
 
 impl Default for Enc {
@@ -171,16 +178,20 @@ impl Enc {
             b: Vec::with_capacity(256),
             kernel: view == View::Kernel,
             nat_le: false,
+            nameless: false,
         }
     }
     /// The exact view with Nat literals hashed by [`Enc::nat_le`]: node
     /// hashes equal exactly when the exact digest's are (a literal's
     /// minimal digits and its canonical decimal determine each other), and
     /// no literal is converted to decimal, which for CFSG's literals of
-    /// millions of digits is nearly all of the digest's time.
+    /// millions of digits is nearly all of the digest's time. Binder names
+    /// are left out (Kompot section 5): node hashes are equal when the
+    /// exact digest's are equal up to binder names.
     pub fn for_parts() -> Enc {
         Enc {
             nat_le: true,
+            nameless: true,
             ..Enc::new()
         }
     }
@@ -278,6 +289,7 @@ impl Enc {
             b.extend_from_slice(body);
             return self.done();
         }
+        let n = if self.nameless { &NAMELESS } else { n };
         let b = self.start(if pi { tag::FORALL } else { tag::LAM });
         b.push(bi);
         b.extend_from_slice(n);
@@ -294,6 +306,7 @@ impl Enc {
             b.extend_from_slice(body);
             return self.done();
         }
+        let n = if self.nameless { &NAMELESS } else { n };
         let b = self.start(tag::LET);
         b.extend_from_slice(n);
         b.extend_from_slice(t);

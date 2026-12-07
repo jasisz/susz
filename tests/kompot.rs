@@ -15,6 +15,8 @@ enum E {
     App(Box<E>, Box<E>),
     Nat(u64),
     Str(&'static str),
+    /// `forallE`: binder name, binder info, type, body
+    Pi(&'static str, &'static str, Box<E>, Box<E>),
 }
 
 fn c(n: &'static str) -> E {
@@ -81,6 +83,12 @@ fn export(decls: &[D], flagged: bool) -> String {
                 let f = ex(out, names, exprs, f);
                 let a = ex(out, names, exprs, a);
                 format!("\"app\":{{\"arg\":{a},\"fn\":{f}}}")
+            }
+            E::Pi(n, bi, t, b) => {
+                let t = ex(out, names, exprs, t);
+                let b = ex(out, names, exprs, b);
+                let n = nm(out, names, n);
+                format!("\"forallE\":{{\"binderInfo\":\"{bi}\",\"body\":{b},\"name\":{n},\"type\":{t}}}")
             }
             E::Nat(k) => format!("\"natVal\":\"{k}\""),
             E::Str(x) => format!("\"strVal\":\"{x}\""),
@@ -403,6 +411,33 @@ fn a_hints_change_matters_to_readers_of_hints() {
     // f's own hints count (condition 3); h read them; g read the value
     assert_eq!(not_carried(&by), vec!["f", "h"]);
     assert_eq!(reason(&sum, Reason::ReadChanged(Part::Hints)), 1);
+}
+
+fn pi(n: &'static str, bi: &'static str) -> E {
+    E::Pi(n, bi, Box::new(c("A")), Box::new(c("A")))
+}
+
+// A kernel never reads binder names (section 5): renaming a binder, as a
+// new Lean does with hygienic names, changes no part; its binder info does.
+#[test]
+fn binder_names_are_not_parts() {
+    let at = |n: &'static str, bi: &'static str| {
+        pack(
+            &[
+                D::Axiom("A", E::Sort(1)),
+                D::Def("f", E::Sort(1), pi(n, bi), 1),
+                D::Axiom("k", app(c("f"), c("A"))),
+            ],
+            false,
+        )
+    };
+    let s = at("x", "default");
+    let p = parts::parts(&s, 1).unwrap();
+    let renamed = parts::parts(&at("_hyg_4166128388", "default"), 1).unwrap();
+    assert_eq!(p.consts, renamed.consts);
+    let implicit = parts::parts(&at("x", "implicit"), 1).unwrap();
+    assert_ne!(p.consts[1].value, implicit.consts[1].value);
+    assert_eq!(p.consts[1].sig, implicit.consts[1].sig);
 }
 
 #[test]

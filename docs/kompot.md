@@ -242,8 +242,10 @@ file it bound it to.
 A trace names parts of constants. Their equality between two Susz files
 is defined here; how a tool decides it (hashes, comparing terms) is its
 choice, since no hash is stored. Parts are defined on the exact encoding
-of Susz 9.3, not the kernel digest of 9.4, because a kernel reads binder
-info and 9.4 drops it.
+of Susz 9.3 with one change: the name of every binder (`forallE`, `lam`,
+`letE`) is left out, since no kernel reads it. They are not the kernel
+digest of 9.4, because a kernel reads binder info and 9.4 drops it, and
+because 9.4 takes an inductive block's recursors as a set.
 
 - `sig`: the constant's 9.3 encoding with the `value` field and the
   `hints` field left out. For a member of an inductive block it is the
@@ -257,7 +259,8 @@ info and 9.4 drops it.
 - `hints`: a definition's hints as encoded in 9.3. Kept apart from `sig`
   because a height changes whenever any definition below it changes.
 
-Equal parts are equal 9.3 encodings of the terms they reach: a tool MAY
+Equal parts are equal 9.3 encodings of the terms they reach, binder names
+aside: a tool MAY
 hash a natural number literal by any injective encoding of its value
 (susz hashes its little-endian digits), since that gives the same
 equality. Constants are matched between two Susz files by name, compared
@@ -482,7 +485,7 @@ static keys of every declaration its records name, values included, so
 two equal keys mean equal content all the way down the dependencies. It
 needs no trace and no kernel: `carry` computes it for every declaration of
 S and of S', in file order. Like the parts (section 5) it is defined on
-Susz 9.3, so a key also covers binder info.
+Susz 9.3 without binder names, so a key also covers binder info.
 
 **Names.** The names of a declaration's records, its sig names and its
 value names, are those of section 6.1 (the `all` lists of definitions,
@@ -841,3 +844,33 @@ The plain checkers, 4 runs each, interleaved: Gruszka j3syl w2
 instructions −0.00 %, cycles −0.5 %, wall −0.8 %, peak memory footprint
 −1.1 %; Pestka Mathlib w8 instructions +0.04 %, cycles +0.3 %, wall
 −0.8 %, peak memory footprint −0.2 % (noise).
+
+**The full CFSG pair (2026-12-07; 965a077 → b78a4e2, Lean 4.35 → 4.36,
+r7a.16xlarge, 64 workers).** Both kernels carried 83.55 %; 6.54 million
+declarations to check. Gruszka: carry 12.5 min, check with K' 1:05:38 and
+241 GB, against about 1:14 for a full check: no gain. The declarations
+left to check held about 80 % of the CPU time (32 ms each against 1.7 ms
+for the carried ones): CFSG's heavy certificates, which read most of Init.
+Most were lost to a `sig` change (11.9 %).
+
+**Binder names left out of the parts (same day).** Many of those `sig`
+changes were binder names alone: a new Lean names hygienic binders anew
+(`List.zipWith.match_1`, read by the heavy certificates of ch40261 and
+kmgen, differs between Lean 4.35 and 4.36 only there). Of the 164,017
+constants of Init, Std and Lean 4.35, 151,224 have equal 9.3 encodings in
+4.36 and 154,793 equal kernel digests. Section 5 now leaves binder names
+out; binder info stays (leaving it out too carried nothing more on the
+pairs below). The slice pairs of the table above (Gruszka 74565a0, two
+workers, check with K'):
+
+| slice | full check | carried, 9.3 parts | with K' | carried, without binder names | with K' |
+| --- | --- | --- | --- | --- | --- |
+| lcomm | 2.84 s | 710 | 0.60 s | 710 | 0.58 s |
+| max3 | 2.64 s | 5,446 | 0.59 s | 5,446 | 0.58 s |
+| u52 | 12.95 s | 11,819 | 0.59 s | 12,400 | 0.59 s |
+| ch40261 | 5.58 s | 574 | 5.80 s | 587 | 0.57 s |
+| kmgen | 10.89 s | 1,754 | 10.51 s | 1,769 | 0.61 s |
+| j3syl | 51.04 s | 133,943 | 1.68 s | 134,878 | 2.19 s |
+
+Every run accepted. The heavy declaration of ch40261 and kmgen carries
+now; how much of the full pair's 11.9 % this recovers is not measured.
