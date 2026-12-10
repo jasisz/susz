@@ -51,33 +51,53 @@ unsafe fn pv(mut p: *mut u8, mut v: u64) -> *mut u8 {
     p.add(1)
 }
 
-// Every declared name once (spec 5.2), checked on canonical names.
+// Every declared name once (spec 5.2), checked on canonical names: one bit
+// per canonical name; the declaration that took a name first is looked for
+// again only when a name comes twice.
 fn unique_names(cn: &crate::canon::Canon, canon: &[u32], dmeta: &[u32], stream: &[u8]) -> R<()> {
-    let mut by: Vec<u32> = vec![u32::MAX; cn.count()];
+    let mut seen: Vec<u64> = vec![0; cn.count().div_ceil(64)];
     let mut q = 0usize;
     let mut di = 0u32;
     while q < dmeta.len() {
         let cnt = dmeta[q + 1] as usize;
-        for &n in &dmeta[q + 2..q + 2 + cnt] {
+        for (j, &n) in dmeta[q + 2..q + 2 + cnt].iter().enumerate() {
             let c = canon[n as usize] as usize;
             if c == crate::canon::ANON as usize {
                 // a structural error of MAIN (spec 5.2)
                 return Err(inv!("declaration {di} declares the anonymous name"));
             }
-            if by[c] != u32::MAX {
+            let (w, bit) = (c / 64, 1u64 << (c % 64));
+            if seen[w] & bit != 0 {
+                let first = first_declaring(canon, dmeta, c as u32, q + 2 + j);
                 let name = cn.display(stream, c as u32);
-                return Err(if by[c] == di {
+                return Err(if first == di {
                     inv!("declaration {di} declares {name} twice")
                 } else {
-                    inv!("{name} is declared twice (declarations {} and {di})", by[c])
+                    inv!("{name} is declared twice (declarations {first} and {di})")
                 });
             }
-            by[c] = di;
+            seen[w] |= bit;
         }
         q += 2 + cnt;
         di += 1;
     }
     Ok(())
+}
+
+// The declaration that declares canonical name c first, before dmeta[upto].
+#[cold]
+fn first_declaring(canon: &[u32], dmeta: &[u32], c: u32, upto: usize) -> u32 {
+    let (mut q, mut di) = (0usize, 0u32);
+    while q < upto {
+        let cnt = dmeta[q + 1] as usize;
+        let end = (q + 2 + cnt).min(upto);
+        if dmeta[q + 2..end].iter().any(|&n| canon[n as usize] == c) {
+            return di;
+        }
+        q += 2 + cnt;
+        di += 1;
+    }
+    di
 }
 
 // A run of expressions one block owns: start..end, block o.
