@@ -5,11 +5,11 @@ use susz::pack::{self, Fault, Options};
 use susz::read::Outcome;
 
 const USAGE: &str = "usage:
-  susz pack IN.ndjson OUT.susz [--no-index] [--threads N]
+  susz pack IN.ndjson OUT.susz [--threads N]
   susz verify FILE.susz [--index]
   susz unpack FILE.susz OUT.ndjson|-
   susz slice IN.susz OUT.susz [--root NAME]... [--roots-file FILE] [--prefix NS]...
-             [--no-index] [--threads N] [--quiet]
+             [--threads N] [--quiet]
   susz axioms FILE.susz [--root NAME]... [--roots-file FILE] [--prefix NS]...
               [--all] [--threads N] [--quiet]
   susz digest FILE [--each] [--kernel]
@@ -144,13 +144,11 @@ fn cmd_pack(args: &[String]) {
     // all cores unless --threads says otherwise
     let mut opts = Options {
         threads: pack::all_cores(),
-        ..Options::default()
     };
     let mut files = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--no-index" => opts.index = false,
             "--threads" => {
                 i += 1;
                 opts.threads = args
@@ -411,7 +409,6 @@ fn unpack_failed(e: susz::unpack::UnpackError) -> ! {
 
 fn cmd_slice(args: &[String]) {
     let mut opts = susz::slice::SliceOptions {
-        index: true,
         threads: 1,
         progress: true,
         ..Default::default()
@@ -439,7 +436,6 @@ fn cmd_slice(args: &[String]) {
                         .map(String::from),
                 );
             }
-            "--no-index" => opts.index = false,
             "--quiet" => opts.progress = false,
             "--threads" => {
                 opts.threads = value(&mut i)

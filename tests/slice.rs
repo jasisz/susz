@@ -6,6 +6,9 @@
 // (cargo test --release -- --ignored) and read from SUSZ_CORPORA (default
 // ~/pestka-corpora), skipped when absent.
 
+#[allow(dead_code)]
+mod common;
+
 use std::io::Read;
 use std::path::PathBuf;
 use susz::pack::{pack_to_vec, Options};
@@ -48,11 +51,10 @@ fn init_prelude() -> Option<Vec<u8>> {
         .clone()
 }
 
-fn opts(roots: &[&str], prefixes: &[&str], index: bool) -> SliceOptions {
+fn opts(roots: &[&str], prefixes: &[&str]) -> SliceOptions {
     SliceOptions {
         roots: roots.iter().map(|s| s.to_string()).collect(),
         prefixes: prefixes.iter().map(|s| s.to_string()).collect(),
-        index,
         threads: 1,
         progress: false,
     }
@@ -119,7 +121,7 @@ fn declared_and_dangling(bytes: &[u8]) -> (Vec<String>, Vec<String>) {
 }
 
 fn check_slice(input: &[u8], roots: &[&str], tag: &str) -> Vec<u8> {
-    let (out, st) = slice_to_vec(input, &opts(roots, &[], true)).unwrap();
+    let (out, st) = slice_to_vec(input, &opts(roots, &[])).unwrap();
     eprintln!("{tag}: {st}");
     match susz::verify(&out) {
         susz::Outcome::Accepted(_) => {}
@@ -136,35 +138,24 @@ fn check_slice(input: &[u8], roots: &[&str], tag: &str) -> Vec<u8> {
         assert!(declared.iter().any(|d| d == r), "{tag}: {r} is missing");
     }
     // a slice is closed: slicing it again by the same roots keeps everything
-    let (again, st2) = slice_to_vec(&out, &opts(roots, &[], true)).unwrap();
+    let (again, st2) = slice_to_vec(&out, &opts(roots, &[])).unwrap();
     assert_eq!(st2.decls.0, st2.decls.1, "{tag}: the slice is not closed");
     assert!(again == out, "{tag}: slicing a slice changes it");
-    // without INDEX: the same file but INDEX
-    let (no_ix, _) = slice_to_vec(input, &opts(roots, &[], false)).unwrap();
-    assert!(File::open(&no_ix)
-        .unwrap()
-        .section(susz::format::SEC_INDEX)
-        .is_none());
-    assert_eq!(
-        susz::digest::of_susz(&no_ix).unwrap(),
-        susz::digest::of_susz(&out).unwrap()
-    );
+    // an input without INDEX gives the same slice, with INDEX
+    let (of_no_ix, _) = slice_to_vec(&common::without_index(input), &opts(roots, &[])).unwrap();
+    assert!(of_no_ix == out, "{tag}: an input without INDEX gives another slice");
     out
 }
 
 #[test]
 fn slicing_everything_gives_the_same_bytes() {
     let Some(b) = init_prelude() else { return };
-    for index in [true, false] {
-        let input = if index {
-            b.clone()
-        } else {
-            let (x, _) = slice_to_vec(&b, &opts(&[], &[""], false)).unwrap();
-            x
-        };
-        let (out, st) = slice_to_vec(&input, &opts(&[], &[""], index)).unwrap();
+    // the input with INDEX, as packers write it, and without, as older
+    // ones could: slices always carry INDEX
+    for (index, input) in [(true, b.clone()), (false, common::without_index(&b))] {
+        let (out, st) = slice_to_vec(&input, &opts(&[], &[""])).unwrap();
         assert_eq!(st.decls.0, st.decls.1);
-        assert!(out == input, "INDEX {index}: other bytes");
+        assert!(out == b, "input INDEX {index}: other bytes");
     }
 }
 
@@ -201,7 +192,7 @@ fn slices_of_init_prelude() {
 #[test]
 fn prefixes_and_missing_roots() {
     let Some(b) = init_prelude() else { return };
-    let (out, st) = slice_to_vec(&b, &opts(&[], &["Nat.add"], true)).unwrap();
+    let (out, st) = slice_to_vec(&b, &opts(&[], &["Nat.add"])).unwrap();
     let (declared, dangling) = declared_and_dangling(&out);
     assert!(dangling.is_empty());
     assert!(st.roots >= 2);
@@ -216,11 +207,11 @@ fn prefixes_and_missing_roots() {
             }
         }
     }
-    match slice_to_vec(&b, &opts(&["Nat.add", "No.Such.thing"], &[], true)) {
+    match slice_to_vec(&b, &opts(&["Nat.add", "No.Such.thing"], &[])) {
         Err(SliceError::NotFound(xs)) => assert_eq!(xs, vec!["No.Such.thing".to_string()]),
         r => panic!("{:?}", r.map(|x| x.1)),
     }
-    match slice_to_vec(&b, &opts(&[], &["No.Such."], true)) {
+    match slice_to_vec(&b, &opts(&[], &["No.Such."])) {
         Err(SliceError::Empty) => {}
         r => panic!("{:?}", r.map(|x| x.1)),
     }
@@ -248,7 +239,7 @@ fn slices_of_init() {
         return;
     }
     let (b, _) = pack_to_vec(&p.to_string_lossy(), &Options::default()).unwrap();
-    let (out, _) = slice_to_vec(&b, &opts(&[], &[""], true)).unwrap();
+    let (out, _) = slice_to_vec(&b, &opts(&[], &[""])).unwrap();
     assert!(out == b, "Init: slicing everything gives other bytes");
     for roots in [
         &["Nat.add_comm"][..],
@@ -294,7 +285,7 @@ fn axioms_are_those_of_the_slice() {
         &["Lean.Macro.throwUnsupported", "Nat.add"],
     ] {
         let a = ax(&b, roots);
-        let (out, _) = slice_to_vec(&b, &opts(roots, &[], false)).unwrap();
+        let (out, _) = slice_to_vec(&b, &opts(roots, &[])).unwrap();
         let of_slice = ax(&out, &[]);
         assert_eq!(a.used, of_slice.used, "{roots:?}");
         let mut both: Vec<String> = a.used.iter().chain(&a.unused).cloned().collect();

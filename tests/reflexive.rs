@@ -30,7 +30,6 @@ fn pack(name: &str, text: &str) -> Result<Vec<u8>, PackError> {
     let one = pack_to_vec(
         &p,
         &Options {
-            index: true,
             threads: 1,
         },
     )
@@ -38,7 +37,6 @@ fn pack(name: &str, text: &str) -> Result<Vec<u8>, PackError> {
     let many = pack_to_vec(
         &p,
         &Options {
-            index: true,
             threads: 4,
         },
     )
@@ -278,7 +276,6 @@ fn slice_keeps_it_left_out() {
     let opts = susz::slice::SliceOptions {
         roots: vec!["ImpMutA".into()],
         prefixes: vec![],
-        index: true,
         threads: 1,
         progress: false,
     };

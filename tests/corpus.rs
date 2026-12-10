@@ -64,8 +64,8 @@ fn tmp(name: &str) -> String {
         .into_owned()
 }
 
-fn opts(index: bool, threads: usize) -> Options {
-    Options { index, threads }
+fn opts(threads: usize) -> Options {
+    Options { threads }
 }
 
 fn sections_except_index(b: &[u8]) -> Vec<(u16, Vec<u8>)> {
@@ -78,21 +78,15 @@ fn sections_except_index(b: &[u8]) -> Vec<(u16, Vec<u8>)> {
 }
 
 fn check_export(path: &str, tag: &str, threads: &[usize]) {
-    let (with, st) = pack_to_vec(path, &opts(true, 1)).unwrap();
+    let (with, st) = pack_to_vec(path, &opts(1)).unwrap();
     eprintln!("{tag}: {st}");
     for &t in threads {
-        let (b, _) = pack_to_vec(path, &opts(true, t)).unwrap();
+        let (b, _) = pack_to_vec(path, &opts(t)).unwrap();
         assert!(b == with, "{tag}: {t} threads give other bytes");
     }
-    let (without, _) = pack_to_vec(path, &opts(false, 1)).unwrap();
-    for &t in threads {
-        let (b, _) = pack_to_vec(path, &opts(false, t)).unwrap();
-        assert!(
-            b == without,
-            "{tag}: {t} threads give other bytes without INDEX"
-        );
-    }
-    // the two settings differ only by INDEX
+    // the same file without INDEX (as packers before 0.7 could write it)
+    // differs only by INDEX and reads the same
+    let without = common::without_index(&with);
     assert_eq!(
         sections_except_index(&with),
         sections_except_index(&without)
@@ -137,7 +131,7 @@ fn check_export(path: &str, tag: &str, threads: &[usize]) {
     let mut w = std::io::BufWriter::new(std::fs::File::create(&nd).unwrap());
     susz::unpack::unpack(&with, &mut w).unwrap();
     drop(w);
-    let (again, _) = pack_to_vec(&nd, &opts(true, 1)).unwrap();
+    let (again, _) = pack_to_vec(&nd, &opts(1)).unwrap();
     assert!(
         again == with,
         "{tag}: unpack + pack does not give the same bytes"
@@ -251,12 +245,12 @@ fn broken_inputs() {
     for (name, body, want) in cases {
         let path = tmp(&format!("broken-{name}.ndjson"));
         std::fs::write(&path, body).unwrap();
-        match pack_to_vec(&path, &opts(true, 1)) {
+        match pack_to_vec(&path, &opts(1)) {
             Ok(_) => panic!("{name}: packed"),
             Err(e) => assert_eq!(e.fault, want, "{name}: {e}"),
         }
         // the parallel read gives the same class
-        if let Err(e) = pack_to_vec(&path, &opts(true, 4)) {
+        if let Err(e) = pack_to_vec(&path, &opts(4)) {
             assert_eq!(e.fault, want, "{name} (4 threads): {e}");
         }
         let _ = std::fs::remove_file(&path);
@@ -284,8 +278,8 @@ fn mdata_is_dropped() {
     let (pa, pb) = (tmp("mdata-a.ndjson"), tmp("mdata-b.ndjson"));
     std::fs::write(&pa, a).unwrap();
     std::fs::write(&pb, b).unwrap();
-    let (x, _) = pack_to_vec(&pa, &opts(true, 1)).unwrap();
-    let (y, _) = pack_to_vec(&pb, &opts(true, 1)).unwrap();
+    let (x, _) = pack_to_vec(&pa, &opts(1)).unwrap();
+    let (y, _) = pack_to_vec(&pb, &opts(1)).unwrap();
     assert!(x == y);
     assert_eq!(
         susz::digest::of_ndjson(&pa).unwrap(),
@@ -312,14 +306,14 @@ fn mdata_data_may_be_absent() {
     std::fs::write(&pa, with).unwrap();
     std::fs::write(&pb, without).unwrap();
     std::fs::write(&pc, no_expr).unwrap();
-    let (x, _) = pack_to_vec(&pa, &opts(true, 1)).unwrap();
-    let (y, _) = pack_to_vec(&pb, &opts(true, 1)).unwrap();
+    let (x, _) = pack_to_vec(&pa, &opts(1)).unwrap();
+    let (y, _) = pack_to_vec(&pb, &opts(1)).unwrap();
     assert!(x == y);
     assert_eq!(
         susz::digest::of_ndjson(&pb).unwrap(),
         susz::digest::of_susz(&y).unwrap()
     );
-    let e = pack_to_vec(&pc, &opts(true, 1)).unwrap_err();
+    let e = pack_to_vec(&pc, &opts(1)).unwrap_err();
     assert_eq!(e.fault, susz::pack::Fault::Invalid);
     assert!(susz::digest::of_ndjson(&pc).is_err());
 }
@@ -458,8 +452,8 @@ fn fast_and_slow_paths_agree() {
     std::fs::write(&pa, &canon).unwrap();
     std::fs::write(&pb, &other).unwrap();
     for t in [1, 4] {
-        let (x, _) = pack_to_vec(&pa, &opts(true, t)).unwrap();
-        let (y, _) = pack_to_vec(&pb, &opts(true, t)).unwrap();
+        let (x, _) = pack_to_vec(&pa, &opts(t)).unwrap();
+        let (y, _) = pack_to_vec(&pb, &opts(t)).unwrap();
         assert!(x == y, "{t} threads: the two writings pack differently");
     }
     let _ = std::fs::remove_file(&pa);

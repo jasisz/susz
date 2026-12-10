@@ -46,8 +46,6 @@ pub struct SliceOptions {
     pub roots: Vec<String>,
     /// Every declaration whose dotted name starts with one of these strings.
     pub prefixes: Vec<String>,
-    /// Write the INDEX section.
-    pub index: bool,
     /// Threads of the writer (the output does not depend on it).
     pub threads: usize,
     /// Report each phase on stderr.
@@ -658,7 +656,6 @@ fn slice_pk(bytes: &[u8], opts: &SliceOptions) -> Result<(Pk, SliceStats), Slice
 
 fn pack_opts(opts: &SliceOptions) -> Options {
     Options {
-        index: opts.index,
         threads: opts.threads.max(1),
     }
 }

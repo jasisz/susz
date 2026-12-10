@@ -184,7 +184,7 @@ struct Ctx<'a> {
 }
 unsafe impl Sync for Ctx<'_> {}
 
-pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R<Stats> {
+pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     let mut tm = super::Times::new();
     let mut pk = pk;
     let n = pk.exprs as usize;
@@ -205,11 +205,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     let beside = threads > 1;
     let mut table: Option<Vec<u8>> = None;
     if !beside {
-        table = Some(names_part(
-            names_in.take().unwrap(),
-            &pk.stream,
-            with_index,
-        )?);
+        table = Some(names_part(names_in.take().unwrap(), &pk.stream)?);
         tm.lap("names");
     }
     let mut name_f: Vec<u32> = vec![UNUSED; pk.names as usize];
@@ -245,7 +241,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     }
     if chk.is_err() {
         if let Some(ni) = names_in.take() {
-            names_part(ni, s, with_index)?;
+            names_part(ni, s)?;
         }
         chk?;
     }
@@ -272,7 +268,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     let (names_res, walked) = std::thread::scope(|sc| {
         let h = names_in
             .take()
-            .map(|ni| sc.spawn(move || names_part(ni, s, with_index)));
+            .map(|ni| sc.spawn(move || names_part(ni, s)));
         let walked = (|| -> R<u32> {
             unsafe {
                 let mut wk = Wk {
@@ -383,10 +379,8 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     // A file with NOREFL has no kind-5 or kind-7 block.
     let mut unrefl = false;
     let mut refl = false;
-    if with_index {
-        ix_kind.reserve(nd);
-        ix_off.reserve(nd);
-    }
+    ix_kind.reserve(nd);
+    ix_off.reserve(nd);
     // PROOFS grows while the columns already written are given back (its
     // pages are only taken as they are written).
     let mut proofs: Vec<u8> = Vec::with_capacity(n * 3 + n / 2 + 4096);
@@ -459,12 +453,10 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
                         d.di
                     ));
                 }
-                if with_index {
-                    sink.put(&main[pos..d.off])?;
-                    pos = d.off;
-                    ix_off.push(sink.total - moff);
-                    ix_kind.push(d.kind);
-                }
+                sink.put(&main[pos..d.off])?;
+                pos = d.off;
+                ix_off.push(sink.total - moff);
+                ix_kind.push(d.kind);
                 if d.hole != usize::MAX {
                     sink.put(&main[pos..d.hole])?;
                     pos = d.hole;
@@ -481,9 +473,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
                     let mut v = Vec::with_capacity(10);
                     wv(&mut v, blen);
                     sink.put(&v)?;
-                    if with_index {
-                        ix_blen.push(blen);
-                    }
+                    ix_blen.push(blen);
                     proofs.extend_from_slice(&before);
                     let mut q = first;
                     while q != u32::MAX {
@@ -545,14 +535,11 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     }
     super::give_back(proofs);
     tm.lap("PROOFS out");
-    let mut index_bytes = 0u64;
-    if with_index {
-        let ix = build_index(&ix_kind, &ix_off, &ix_blen, &table);
-        let off = sink.total;
-        sink.put(&ix)?;
-        index_bytes = ix.len() as u64;
-        dir.push((format::SEC_INDEX, 0, off, index_bytes));
-    }
+    let ix = build_index(&ix_kind, &ix_off, &ix_blen, &table);
+    let off = sink.total;
+    sink.put(&ix)?;
+    let index_bytes = ix.len() as u64;
+    dir.push((format::SEC_INDEX, 0, off, index_bytes));
     tm.lap("INDEX");
     let soff = sink.total;
     sink.put(&pk.meta)?;
@@ -1198,9 +1185,9 @@ struct NamesIn {
 }
 
 // The canonical names made (when the reading left them), every declared
-// name checked to be declared once, and INDEX's name table (empty without
-// an index); the names given back after.
-fn names_part(ni: NamesIn, stream: &[u8], with_index: bool) -> R<Vec<u8>> {
+// name checked to be declared once, and INDEX's name table; the names given
+// back after.
+fn names_part(ni: NamesIn, stream: &[u8]) -> R<Vec<u8>> {
     let NamesIn {
         mut cn,
         mut canon,
@@ -1212,11 +1199,7 @@ fn names_part(ni: NamesIn, stream: &[u8], with_index: bool) -> R<Vec<u8>> {
         (cn, canon) = super::par::make_canon(stream, names);
     }
     let r = unique_names(&cn, &canon, &dmeta, stream);
-    let table = match r {
-        Ok(()) if with_index => Ok(name_table(&cn, &canon, &dmeta, stream)),
-        Ok(()) => Ok(Vec::new()),
-        Err(e) => Err(e),
-    };
+    let table = r.map(|()| name_table(&cn, &canon, &dmeta, stream));
     give_back_names(&mut cn, &mut canon, &mut dmeta);
     table
 }

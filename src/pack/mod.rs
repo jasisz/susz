@@ -160,11 +160,9 @@ fn release(from: usize, to: usize) {
     }
 }
 
-/// Packing options.
+/// Packing options. The packed file always carries an INDEX section.
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Write the INDEX section (the default).
-    pub index: bool,
     /// Workers reading the input and writing the output (1, the default:
     /// one thread). The output does not depend on it.
     pub threads: usize,
@@ -178,10 +176,7 @@ pub fn all_cores() -> usize {
 
 impl Default for Options {
     fn default() -> Self {
-        Options {
-            index: true,
-            threads: 1,
-        }
+        Options { threads: 1 }
     }
 }
 
@@ -240,7 +235,7 @@ impl fmt::Display for Stats {
 pub fn pack_to_vec(input: &str, opts: &Options) -> R<(Vec<u8>, Stats)> {
     let (pk, parallel) = read(input, opts)?;
     let mut out = Vec::new();
-    let mut st = write::write(pk, &mut out, opts.index, opts.threads)?;
+    let mut st = write::write(pk, &mut out, opts.threads)?;
     st.parallel = parallel;
     Ok((out, st))
 }
@@ -266,7 +261,7 @@ pub(crate) fn write_file(pk: pk::Pk, output: &str, opts: &Options) -> R<Stats> {
     let res = (|| {
         let f = std::fs::File::create(&tmp).map_err(|e| cant!("cannot write {tmp}: {e}"))?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
-        let st = write::write(pk, &mut w, opts.index, opts.threads)?;
+        let st = write::write(pk, &mut w, opts.threads)?;
         use std::io::Write;
         let mut tm = Times::new();
         w.flush().map_err(|e| cant!("cannot write {tmp}: {e}"))?;
@@ -290,7 +285,7 @@ pub(crate) fn write_file(pk: pk::Pk, output: &str, opts: &Options) -> R<Stats> {
 // Writes what `pk` read to bytes in memory (slicing, in tests).
 pub(crate) fn write_vec(pk: pk::Pk, opts: &Options) -> R<(Vec<u8>, Stats)> {
     let mut out = Vec::new();
-    let st = write::write(pk, &mut out, opts.index, opts.threads)?;
+    let st = write::write(pk, &mut out, opts.threads)?;
     Ok((out, st))
 }
 

@@ -4,6 +4,9 @@
 // The Susz side reads with the reader, the ndjson side with a parser of its
 // own; the packer writes the Susz files compared.
 
+#[allow(dead_code)]
+mod common;
+
 use std::io::Read;
 use std::path::PathBuf;
 use susz::digest::{self, Hash, View};
@@ -50,10 +53,10 @@ fn each_susz_in(bytes: &[u8], view: View) -> Each {
     (s.digest, v)
 }
 
-fn pack(tag: &str, text: &str, index: bool) -> Vec<u8> {
+fn pack(tag: &str, text: &str) -> Vec<u8> {
     let p = tmp(&format!("{tag}.ndjson"));
     std::fs::write(&p, text).unwrap();
-    let (b, _) = pack_to_vec(&p, &Options { index, threads: 1 })
+    let (b, _) = pack_to_vec(&p, &Options { threads: 1 })
         .unwrap_or_else(|e| panic!("{tag}: pack: {e}"));
     let _ = std::fs::remove_file(&p);
     b
@@ -67,8 +70,9 @@ fn agree(tag: &str, text: &str) -> Each {
 
 fn agree_in(tag: &str, text: &str, view: View) -> Each {
     let nd = each_nd_in(text.as_bytes(), view);
-    for index in [true, false] {
-        let s = each_susz_in(&pack(tag, text, index), view);
+    let b = pack(tag, text);
+    for b in [common::without_index(&b), b] {
+        let s = each_susz_in(&b, view);
         assert_eq!(s.1.len(), nd.1.len(), "{tag}: declaration count");
         for (i, (a, b)) in s.1.iter().zip(&nd.1).enumerate() {
             assert!(a == b, "{tag}: declaration {i} ({}) differs", b.2);
@@ -495,7 +499,7 @@ fn init_prelude_agrees() {
     };
     let nd = agree("init-prelude", &t);
     assert!(nd.1.len() > 1000);
-    let b = pack("init-prelude-u", &t, true);
+    let b = pack("init-prelude-u", &t);
     let mut out = Vec::new();
     susz::unpack::unpack(&b, &mut out).unwrap();
     assert!(each_nd(&out) == nd, "the unpacked export differs");
@@ -506,7 +510,7 @@ fn init_prelude_agrees() {
 #[test]
 fn broken_inputs_are_errors() {
     let t = text(&base());
-    let mut b = pack("broken", &t, true);
+    let mut b = pack("broken", &t);
     // a byte of the last declaration record changed: malformed or other
     // declarations, never a panic
     assert!(digest::of_susz(&b[..b.len() - 1]).is_err());
