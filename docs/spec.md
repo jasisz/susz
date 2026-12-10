@@ -152,7 +152,7 @@ end-magic = 5A 53 55 53                                           ; "ZSUS"
 | 2 | PROOFS | yes | iff some kind-6 declaration exists | proof blocks (section 6) |
 | 3 | SOURCE | no | no | the source export's `meta` object, verbatim UTF-8 JSON (A.10) |
 | 4 | PAD | no | no | zero bytes, for alignment; MUST be all `0x00` |
-| 5 | INDEX | no | no (written by default, `--no-index` omits it) | declaration index and name table (section 6a) |
+| 5 | INDEX | no | no (readers take files without it; `susz pack` always writes it) | declaration index and name table (section 6a) |
 | 6 | FLAGS | yes | iff some kind-7 or kind-8 declaration exists (then no kind-5 one does) | none: the section MUST be empty (length 0) |
 | 7 | NOREFL | yes | iff some kind-8 declaration exists (then no kind-5 or kind-7 one does) | none: the section MUST be empty (length 0) |
 | 8..0x7FFF | reserved (część na kompot) | | | |
@@ -628,14 +628,14 @@ packers produce identical bytes.
   flags all or none, and `isReflexive` all or none (section 9.2), a packed
   file has only kind-8 blocks (with FLAGS and NOREFL), only kind-7 blocks
   (with FLAGS), or only kind-5 blocks (with neither).
-- INDEX is written by default and left out with `--no-index`. Every
-  canonical packer has this option.
+- INDEX is always written. (Files without INDEX are still well-formed, and
+  readers take them; earlier packers could leave it out.)
 - SOURCE is always written. It holds the source export's `meta` object, byte
   for byte as in the export's header line.
 - There is no PAD and no private section.
-- Canonical bytes are defined per export and INDEX setting. For each setting,
-  canonical packers MUST write identical bytes. The files for the two
-  settings differ only by the INDEX section and its directory entry.
+- Canonical bytes are defined per export. Canonical packers MUST write
+  identical bytes. The same file without INDEX, as earlier packers could
+  write it, differs only by the INDEX section and its directory entry.
 
 ### 9.1 What packing drops (normative)
 
@@ -931,9 +931,8 @@ A conformant **reader** MUST:
 
 A conformant **packer** MUST write only well-formed files, MUST be
 deterministic, and MUST accept and refuse inputs as in section 9.2. A
-**canonical** packer MUST write the section 9 layout, with INDEX by default
-and without it under `--no-index`. Canonical packers MUST agree byte for
-byte on every corpus file, for each setting.
+**canonical** packer MUST write the section 9 layout, INDEX included.
+Canonical packers MUST agree byte for byte on every corpus file.
 
 ## 11. Test vectors and corpus
 
@@ -973,9 +972,9 @@ byte on every corpus file, for each setting.
   declaration failures, not malformed files, but they sit with the reject
   vectors because the outcome is rejected.
 - **Decline:** major 2; unknown must-understand section.
-- **Corpus.** Every canonical packer packs the test exports and Init, with
-  and without `--no-index`. For each setting the files must be
-  byte-identical. The two settings must give the same full-check outcome.
+- **Corpus.** Every canonical packer packs the test exports and Init. The
+  files must be byte-identical. The same files without INDEX must give the
+  same full-check outcome.
   The files must round-trip to the export's records, up to what section 9.1
   drops. CI runs the vectors and init-prelude, an export of Lean's
   `Init.Prelude` kept in the repository. Init and larger exports such as
@@ -1010,7 +1009,7 @@ These choices date from 2026-11-12.
 | A.8 | unique declared names | structural rule of the format | checker refuses to reorder on duplicates |
 | A.9 | literal-implied constants | checker: file-order prefix up to their last declaration | per-block cache isolation; or fail T |
 | A.10 | meta | verbatim JSON in informational SOURCE | binary fields |
-| A.11 | declaration index | INDEX in Susz 1, written by default, `--no-index` omits it; full checks ignore it (section 6a) | no index |
+| A.11 | declaration index | INDEX in Susz 1, optional for readers, always written by `susz pack`; full checks ignore it (section 6a) | no index |
 | A.12 | conformance pins error location | yes (section, record offset) | outcome only |
 | A.13 | duplicate frontier entries | rejected | allowed |
 | A.14 | `minor` version field | none (sections announce features) | u16 minor, informational |
@@ -1124,8 +1123,9 @@ version, Lean version, githash) would lose unknown keys.
 section and the record number (section 8).
 
 **R9. INDEX (A.11).** INDEX is in Susz 1 (section 6a), for other checkers and
-for checking part of a file. Packers write it by default, and `--no-index`
-leaves it out. It is informational. A full check ignores it, and the verdict
+for checking part of a file. The section is optional: readers take files
+without it. `susz pack` (and every canonical packer) always writes it. It is
+informational. A full check ignores it, and the verdict
 never depends on it. A reader that relies on an entry verifies it. A bad
 entry gives that reader's subset check the outcome "index invalid". INDEX
 finds a declaration and its block by name without decoding proof blocks.

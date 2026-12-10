@@ -1039,6 +1039,7 @@ pub fn read_file(path: &str, pk: &mut Pk, chunk: usize) -> R<()> {
             break;
         }
     }
+    super::give_back(buf);
     if !rd.header_done {
         return Err("empty file".into());
     }

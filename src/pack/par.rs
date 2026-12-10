@@ -71,6 +71,7 @@ fn parse_range(path: &str, from: u64, to: u64, pk: &mut Pk) -> R<()> {
         }
     }
     pk.finish_range();
+    super::give_back(buf);
     Ok(())
 }
 

@@ -51,33 +51,53 @@ unsafe fn pv(mut p: *mut u8, mut v: u64) -> *mut u8 {
     p.add(1)
 }
 
-// Every declared name once (spec 5.2), checked on canonical names.
+// Every declared name once (spec 5.2), checked on canonical names: one bit
+// per canonical name; the declaration that took a name first is looked for
+// again only when a name comes twice.
 fn unique_names(cn: &crate::canon::Canon, canon: &[u32], dmeta: &[u32], stream: &[u8]) -> R<()> {
-    let mut by: Vec<u32> = vec![u32::MAX; cn.count()];
+    let mut seen: Vec<u64> = vec![0; cn.count().div_ceil(64)];
     let mut q = 0usize;
     let mut di = 0u32;
     while q < dmeta.len() {
         let cnt = dmeta[q + 1] as usize;
-        for &n in &dmeta[q + 2..q + 2 + cnt] {
+        for (j, &n) in dmeta[q + 2..q + 2 + cnt].iter().enumerate() {
             let c = canon[n as usize] as usize;
             if c == crate::canon::ANON as usize {
                 // a structural error of MAIN (spec 5.2)
                 return Err(inv!("declaration {di} declares the anonymous name"));
             }
-            if by[c] != u32::MAX {
+            let (w, bit) = (c / 64, 1u64 << (c % 64));
+            if seen[w] & bit != 0 {
+                let first = first_declaring(canon, dmeta, c as u32, q + 2 + j);
                 let name = cn.display(stream, c as u32);
-                return Err(if by[c] == di {
+                return Err(if first == di {
                     inv!("declaration {di} declares {name} twice")
                 } else {
-                    inv!("{name} is declared twice (declarations {} and {di})", by[c])
+                    inv!("{name} is declared twice (declarations {first} and {di})")
                 });
             }
-            by[c] = di;
+            seen[w] |= bit;
         }
         q += 2 + cnt;
         di += 1;
     }
     Ok(())
+}
+
+// The declaration that declares canonical name c first, before dmeta[upto].
+#[cold]
+fn first_declaring(canon: &[u32], dmeta: &[u32], c: u32, upto: usize) -> u32 {
+    let (mut q, mut di) = (0usize, 0u32);
+    while q < upto {
+        let cnt = dmeta[q + 1] as usize;
+        let end = (q + 2 + cnt).min(upto);
+        if dmeta[q + 2..end].iter().any(|&n| canon[n as usize] == c) {
+            return di;
+        }
+        q += 2 + cnt;
+        di += 1;
+    }
+    di
 }
 
 // A run of expressions one block owns: start..end, block o.
@@ -164,7 +184,7 @@ struct Ctx<'a> {
 }
 unsafe impl Sync for Ctx<'_> {}
 
-pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R<Stats> {
+pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     let mut tm = super::Times::new();
     let mut pk = pk;
     let n = pk.exprs as usize;
@@ -185,11 +205,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     let beside = threads > 1;
     let mut table: Option<Vec<u8>> = None;
     if !beside {
-        table = Some(names_part(
-            names_in.take().unwrap(),
-            &pk.stream,
-            with_index,
-        )?);
+        table = Some(names_part(names_in.take().unwrap(), &pk.stream)?);
         tm.lap("names");
     }
     let mut name_f: Vec<u32> = vec![UNUSED; pk.names as usize];
@@ -225,7 +241,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     }
     if chk.is_err() {
         if let Some(ni) = names_in.take() {
-            names_part(ni, s, with_index)?;
+            names_part(ni, s)?;
         }
         chk?;
     }
@@ -252,7 +268,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     let (names_res, walked) = std::thread::scope(|sc| {
         let h = names_in
             .take()
-            .map(|ni| sc.spawn(move || names_part(ni, s, with_index)));
+            .map(|ni| sc.spawn(move || names_part(ni, s)));
         let walked = (|| -> R<u32> {
             unsafe {
                 let mut wk = Wk {
@@ -363,10 +379,8 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     // A file with NOREFL has no kind-5 or kind-7 block.
     let mut unrefl = false;
     let mut refl = false;
-    if with_index {
-        ix_kind.reserve(nd);
-        ix_off.reserve(nd);
-    }
+    ix_kind.reserve(nd);
+    ix_off.reserve(nd);
     // PROOFS grows while the columns already written are given back (its
     // pages are only taken as they are written).
     let mut proofs: Vec<u8> = Vec::with_capacity(n * 3 + n / 2 + 4096);
@@ -439,12 +453,10 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
                         d.di
                     ));
                 }
-                if with_index {
-                    sink.put(&main[pos..d.off])?;
-                    pos = d.off;
-                    ix_off.push(sink.total - moff);
-                    ix_kind.push(d.kind);
-                }
+                sink.put(&main[pos..d.off])?;
+                pos = d.off;
+                ix_off.push(sink.total - moff);
+                ix_kind.push(d.kind);
                 if d.hole != usize::MAX {
                     sink.put(&main[pos..d.hole])?;
                     pos = d.hole;
@@ -461,9 +473,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
                     let mut v = Vec::with_capacity(10);
                     wv(&mut v, blen);
                     sink.put(&v)?;
-                    if with_index {
-                        ix_blen.push(blen);
-                    }
+                    ix_blen.push(blen);
                     proofs.extend_from_slice(&before);
                     let mut q = first;
                     while q != u32::MAX {
@@ -525,14 +535,11 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, with_index: bool, threads: usize) -> R
     }
     super::give_back(proofs);
     tm.lap("PROOFS out");
-    let mut index_bytes = 0u64;
-    if with_index {
-        let ix = build_index(&ix_kind, &ix_off, &ix_blen, &table);
-        let off = sink.total;
-        sink.put(&ix)?;
-        index_bytes = ix.len() as u64;
-        dir.push((format::SEC_INDEX, 0, off, index_bytes));
-    }
+    let ix = build_index(&ix_kind, &ix_off, &ix_blen, &table);
+    let off = sink.total;
+    sink.put(&ix)?;
+    let index_bytes = ix.len() as u64;
+    dir.push((format::SEC_INDEX, 0, off, index_bytes));
     tm.lap("INDEX");
     let soff = sink.total;
     sink.put(&pk.meta)?;
@@ -1178,9 +1185,9 @@ struct NamesIn {
 }
 
 // The canonical names made (when the reading left them), every declared
-// name checked to be declared once, and INDEX's name table (empty without
-// an index); the names given back after.
-fn names_part(ni: NamesIn, stream: &[u8], with_index: bool) -> R<Vec<u8>> {
+// name checked to be declared once, and INDEX's name table; the names given
+// back after.
+fn names_part(ni: NamesIn, stream: &[u8]) -> R<Vec<u8>> {
     let NamesIn {
         mut cn,
         mut canon,
@@ -1192,11 +1199,7 @@ fn names_part(ni: NamesIn, stream: &[u8], with_index: bool) -> R<Vec<u8>> {
         (cn, canon) = super::par::make_canon(stream, names);
     }
     let r = unique_names(&cn, &canon, &dmeta, stream);
-    let table = match r {
-        Ok(()) if with_index => Ok(name_table(&cn, &canon, &dmeta, stream)),
-        Ok(()) => Ok(Vec::new()),
-        Err(e) => Err(e),
-    };
+    let table = r.map(|()| name_table(&cn, &canon, &dmeta, stream));
     give_back_names(&mut cn, &mut canon, &mut dmeta);
     table
 }
@@ -1209,41 +1212,156 @@ fn give_back_names(cn: &mut crate::canon::Canon, canon: &mut Vec<u32>, dmeta: &m
 }
 
 // INDEX's name table: every declared name, sorted by key, front-coded.
+// A key is its name's components root first, each `01 len bytes` or
+// `02 value`; no component's bytes begin another's, so the keys in order
+// are the names' tree walked parent first, each one's children in the order
+// of their last components' bytes. The tree is the declared names and the
+// prefixes they have.
 fn name_table(cn: &crate::canon::Canon, canon: &[u32], dmeta: &[u32], stream: &[u8]) -> Vec<u8> {
-    let mut ix: Vec<u8> = Vec::new();
-    let mut arena: Vec<u8> = Vec::new();
-    let mut keys: Vec<(usize, usize, u32)> = Vec::new();
+    const NO: u32 = u32::MAX;
+    // (prefix, name, its declaration or NO): the declared names first
+    let mut tree: Vec<(u32, u32, u32)> = Vec::new();
+    let mut seen: Vec<u64> = vec![0; cn.count().div_ceil(64)];
     let mut q = 0usize;
     let mut di = 0u32;
     while q < dmeta.len() {
         let cnt = dmeta[q + 1] as usize;
         for &nm in &dmeta[q + 2..q + 2 + cnt] {
             let c = canon[nm as usize];
-            let start = arena.len();
-            cn.key(stream, c, &mut arena);
-            keys.push((start, arena.len(), di));
+            seen[c as usize / 64] |= 1 << (c % 64);
+            tree.push((cn.pre[c as usize], c, di));
         }
         q += 2 + cnt;
         di += 1;
     }
-    let key = |k: &(usize, usize, u32)| &arena[k.0..k.1];
-    keys.sort_unstable_by(|a, b| key(a).cmp(key(b)));
-    format::put_varint(&mut ix, keys.len() as u64);
-    let mut last: &[u8] = &[];
-    for k in &keys {
-        let cur = key(k);
-        let shared = last
-            .iter()
-            .zip(cur.iter())
-            .take_while(|(x, y)| x == y)
-            .count();
-        format::put_varint(&mut ix, shared as u64);
-        format::put_varint(&mut ix, (cur.len() - shared) as u64);
-        ix.extend_from_slice(&cur[shared..]);
-        format::put_varint(&mut ix, k.2 as u64);
-        last = cur;
+    let keys = tree.len();
+    for i in 0..keys {
+        let mut x = tree[i].0;
+        while x != crate::canon::ANON && seen[x as usize / 64] & 1 << (x % 64) == 0 {
+            seen[x as usize / 64] |= 1 << (x % 64);
+            let p = cn.pre[x as usize];
+            tree.push((p, x, NO));
+            x = p;
+        }
+    }
+    drop(seen);
+    // each one's last component's bytes, its first 8 big-endian beside
+    // (zeros after fewer: they order the components or tie)
+    let mut parts: Vec<u8> = Vec::new();
+    let mut nodes: Vec<Node> = Vec::with_capacity(tree.len());
+    for &(pre, x, d) in &tree {
+        let at = parts.len();
+        cn.key_part(stream, x, &mut parts);
+        let p = &parts[at..];
+        let mut h = [0u8; 8];
+        let k = p.len().min(8);
+        h[..k].copy_from_slice(&p[..k]);
+        nodes.push(Node {
+            head: u64::from_be_bytes(h),
+            pre,
+            x,
+            at,
+            d,
+        });
+    }
+    drop(tree);
+    // siblings together, in the order of their last components
+    let part = |n: &Node| key_part_at(&parts, n.at);
+    nodes.sort_unstable_by(|a, b| {
+        (a.pre, a.head)
+            .cmp(&(b.pre, b.head))
+            .then_with(|| part(a).cmp(part(b)))
+    });
+    // each one's children: where they start and end in the order
+    let mut pos: Vec<u32> = vec![NO; cn.count()];
+    for (i, n) in nodes.iter().enumerate() {
+        pos[n.x as usize] = i as u32;
+    }
+    let mut kids: Vec<(u32, u32)> = vec![(0, 0); nodes.len()];
+    let mut roots = (0u32, 0u32);
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let p = nodes[i].pre;
+        let mut j = i + 1;
+        while j < nodes.len() && nodes[j].pre == p {
+            j += 1;
+        }
+        if p == crate::canon::ANON {
+            roots = (i as u32, j as u32);
+        } else {
+            kids[pos[p as usize] as usize] = (i as u32, j as u32);
+        }
+        i = j;
+    }
+    drop(pos);
+    let mut ix: Vec<u8> = Vec::new();
+    format::put_varint(&mut ix, keys as u64);
+    // the key being walked, the last one written, how far they agree
+    let mut cur: Vec<u8> = Vec::new();
+    let mut last: Vec<u8> = Vec::new();
+    let mut same = 0usize;
+    // per level: the next sibling, the end of the siblings, the key's length above
+    let mut stack: Vec<(u32, u32, usize)> = vec![(roots.0, roots.1, 0)];
+    while let Some(top) = stack.last_mut() {
+        if top.0 == top.1 {
+            stack.pop();
+            continue;
+        }
+        let (i, base) = (top.0 as usize, top.2);
+        top.0 += 1;
+        let n = &nodes[i];
+        cur.truncate(base);
+        cur.extend_from_slice(part(n));
+        if same >= base {
+            same = base;
+            while same < cur.len() && same < last.len() && cur[same] == last[same] {
+                same += 1;
+            }
+        }
+        if n.d != NO {
+            format::put_varint(&mut ix, same as u64);
+            format::put_varint(&mut ix, (cur.len() - same) as u64);
+            ix.extend_from_slice(&cur[same..]);
+            format::put_varint(&mut ix, n.d as u64);
+            last.truncate(same);
+            last.extend_from_slice(&cur[same..]);
+            same = cur.len();
+        }
+        let (lo, hi) = kids[i];
+        if lo < hi {
+            stack.push((lo, hi, cur.len()));
+        }
     }
     ix
+}
+
+// A name of INDEX's name table's tree: the first 8 bytes of its last
+// component, its prefix, itself, where its last component is, the
+// declaration declaring it (or none).
+struct Node {
+    head: u64,
+    at: usize,
+    pre: u32,
+    x: u32,
+    d: u32,
+}
+
+// The key component (`01 len bytes` or `02 value`) at p[at..].
+fn key_part_at(p: &[u8], at: usize) -> &[u8] {
+    let (mut i, mut v, mut sh) = (at + 1, 0u64, 0);
+    loop {
+        let b = p[i];
+        i += 1;
+        v |= ((b & 127) as u64) << sh;
+        if b < 128 {
+            break;
+        }
+        sh += 7;
+    }
+    if p[at] == 1 {
+        i += v as usize;
+    }
+    &p[at..i]
 }
 
 // The parts of an expression record of xbuf at off: expression children,

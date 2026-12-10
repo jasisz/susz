@@ -28,7 +28,6 @@ fn tmp(name: &str, text: &str) -> String {
 
 fn pack(name: &str, text: &str) -> Result<Vec<u8>, PackError> {
     let opts = Options {
-        index: true,
         threads: 1,
     };
     let p = tmp(name, text);
@@ -37,7 +36,6 @@ fn pack(name: &str, text: &str) -> Result<Vec<u8>, PackError> {
     let many = pack_to_vec(
         &p,
         &Options {
-            index: true,
             threads: 4,
         },
     )
@@ -372,7 +370,6 @@ fn slice_keeps_flags() {
     let opts = susz::slice::SliceOptions {
         roots: vec!["LAnd".into()],
         prefixes: vec![],
-        index: true,
         threads: 1,
         progress: false,
     };

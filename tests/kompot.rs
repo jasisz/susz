@@ -197,7 +197,6 @@ fn pack(decls: &[D], flagged: bool) -> Vec<u8> {
     let (b, _) = pack_to_vec(
         &p,
         &Options {
-            index: true,
             threads: 1,
         },
     )
@@ -730,7 +729,6 @@ fn rule_p_failures_are_refused() {
     let packed = pack_to_vec(
         &p,
         &Options {
-            index: true,
             threads: 1,
         },
     );

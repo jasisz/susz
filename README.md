@@ -44,15 +44,15 @@ cargo install susz --features mmap   # Susz inputs are mapped, not read
 
 Or the latest from this repository: `cargo install --git https://github.com/jasisz/susz`.
 
-The crate's version is not the format's. Every release so far, 0.6 included, writes and reads Susz 1 ([docs/spec.md](docs/spec.md)), so files packed by any of them read with any other, except that a reader declines a file with a must-understand section newer than itself (FLAGS before 0.4, NOREFL before 0.5). 0.2.0 changed only the library's `digest` API; 0.2.1 adds `digest --kernel` (spec 9.4); 0.2.2 converts big Nat literals with dashu-int instead of malachite (LGPL), with the same bytes, and packs `mdata` without `data` (spec 9.1). 0.3.0 adds `susz::pack::Packer`, which packs records handed over one at a time, without ndjson, into the same bytes. 0.4.0 packs and reads lean4export 3.2 exports with the inductive flags of the kernel renovation ([lean4#16595](https://github.com/leanprover/lean4/pull/16595)) under the 2026-11-24 revision of the spec (flagged blocks of kind 7 and the must-understand FLAGS section); the API gains `format::IndFlags`, `pack::IndType::flags`, `read::IndType::flags`, `read::Inductive::flagged`, `digest::IndType::flags` and `read::Class::FlagsSection`. Files from 3.1 exports come out byte for byte as before. 0.5.0 packs and reads exports without `isReflexive` (Lean after lean4#16595) under the second 2026-11-24 revision (Appendix D: kind 8 and the must-understand NOREFL section); `is_reflexive` becomes `Option<bool>` in `pack::IndType`, `read::IndType` and `digest::IndType`, and the API gains `format::SEC_NOREFL` and `read::Inductive::reflexive`. Files from exports that carry `isReflexive` come out byte for byte as before. 0.5.1 packs mathlib about 25% faster on all cores (the names are computed beside the walk back), with the same bytes. 0.6.0 adds Kompot ([docs/kompot.md](docs/kompot.md), below): `susz kompot show`, `carry` and `parts`, and the modules `kompot`, `carry`, `allow`, `parts` and `statickey`; the Susz format and the bytes `pack` writes are unchanged.
+The crate's version is not the format's. Every release so far, 0.7 included, writes and reads Susz 1 ([docs/spec.md](docs/spec.md)), so files packed by any of them read with any other, except that a reader declines a file with a must-understand section newer than itself (FLAGS before 0.4, NOREFL before 0.5). 0.2.0 changed only the library's `digest` API; 0.2.1 adds `digest --kernel` (spec 9.4); 0.2.2 converts big Nat literals with dashu-int instead of malachite (LGPL), with the same bytes, and packs `mdata` without `data` (spec 9.1). 0.3.0 adds `susz::pack::Packer`, which packs records handed over one at a time, without ndjson, into the same bytes. 0.4.0 packs and reads lean4export 3.2 exports with the inductive flags of the kernel renovation ([lean4#16595](https://github.com/leanprover/lean4/pull/16595)) under the 2026-11-24 revision of the spec (flagged blocks of kind 7 and the must-understand FLAGS section); the API gains `format::IndFlags`, `pack::IndType::flags`, `read::IndType::flags`, `read::Inductive::flagged`, `digest::IndType::flags` and `read::Class::FlagsSection`. Files from 3.1 exports come out byte for byte as before. 0.5.0 packs and reads exports without `isReflexive` (Lean after lean4#16595) under the second 2026-11-24 revision (Appendix D: kind 8 and the must-understand NOREFL section); `is_reflexive` becomes `Option<bool>` in `pack::IndType`, `read::IndType` and `digest::IndType`, and the API gains `format::SEC_NOREFL` and `read::Inductive::reflexive`. Files from exports that carry `isReflexive` come out byte for byte as before. 0.5.1 packs mathlib about 25% faster on all cores (the names are computed beside the walk back), with the same bytes. 0.6.0 adds Kompot ([docs/kompot.md](docs/kompot.md), below): `susz kompot show`, `carry` and `parts`, and the modules `kompot`, `carry`, `allow`, `parts` and `statickey`; the Susz format and the bytes `pack` writes are unchanged. 0.7.0 changes the API: `pack` and `slice` always write INDEX; `--no-index`, `pack::Options::index` and `slice::SliceOptions::index` are gone, files without INDEX still read as before, and the bytes are those 0.6 writes with the index. INDEX's name table now walks the names' tree instead of sorting whole keys, so the index costs about nothing in wall time, and packing gives back its read buffers early (mathlib's peak 1.78 GB → 1.59 GB).
 
 ## Usage
 
 ```sh
-susz pack IN.ndjson OUT.susz [--no-index] [--threads N]
+susz pack IN.ndjson OUT.susz [--threads N]
 susz verify FILE.susz [--index]
 susz unpack FILE.susz OUT.ndjson|-
-susz slice IN.susz OUT.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--no-index] [--threads N] [--quiet]
+susz slice IN.susz OUT.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--threads N] [--quiet]
 susz axioms FILE.susz [--root NAME]... [--roots-file FILE] [--prefix NS]... [--all] [--threads N] [--quiet]
 susz digest FILE [--each] [--kernel]
 susz digest A B [--kernel]
@@ -63,8 +63,8 @@ susz kompot parts FILE.susz [--threads N]
 
 `pack` converts an export. It uses all cores unless `--threads N` says how
 many threads to use; the same export always gives the same bytes, no matter
-how many threads. `--no-index` leaves the index out. The output
-only appears once it is complete, so you never end up with half a file.
+how many threads. It always writes the index (INDEX); readers still take
+files without one. The output only appears once it is complete, so you never end up with half a file.
 
 `pack` reads the export once, in pieces, and never holds all of it. What it
 does hold is the expressions: a 1-byte kind, two 4-byte columns for the
@@ -78,11 +78,8 @@ index, two):
 | | wall | instructions | peak footprint | max RSS |
 | --- | --- | --- | --- | --- |
 | 1 thread | 5.1 s | 34.0 G | 1652 MB | 2053 MB |
-| 1 thread, `--no-index` | 4.7 s | 31.9 G | 1570 MB | 1976 MB |
 | 4 threads | 2.2 s | 34.4 G | 1651 MB | 2149 MB |
-| 4 threads, `--no-index` | 1.9 s | 32.4 G | 1600 MB | 2080 MB |
 | 8 threads | 1.8 s | 34.5 G | 1772 MB | 2298 MB |
-| 8 threads, `--no-index` | 1.5 s | 32.4 G | 1706 MB | 2232 MB |
 
 (MB here are MiB.) The max RSS is higher than the footprint because the
 columns `pack` is done with are handed back to the system as it goes; macOS

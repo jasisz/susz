@@ -188,3 +188,40 @@ pub fn same_events(bytes: &[u8]) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// `bytes`, a Susz file, with its INDEX section taken out: the file a packer
+/// writing no INDEX would give (the sections after it moved up, the
+/// directory without its entry). Packers always write INDEX; readers take
+/// files without it.
+#[allow(dead_code)]
+pub fn without_index(bytes: &[u8]) -> Vec<u8> {
+    use susz::format::{END_MAGIC, SEC_INDEX};
+    let f = File::open(bytes).unwrap();
+    let Some(ix) = f.sections.iter().find(|s| s.id == SEC_INDEX).copied() else {
+        return bytes.to_vec();
+    };
+    let (a, b) = (ix.offset as usize, (ix.offset + ix.length) as usize);
+    let mut out = bytes[..a].to_vec();
+    out.extend_from_slice(&bytes[b..f.trailer as usize]);
+    let dir: Vec<_> = f.sections.iter().filter(|s| s.id != SEC_INDEX).collect();
+    for c in f.counts {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    out.extend_from_slice(&(dir.len() as u32).to_le_bytes());
+    for s in &dir {
+        let off = if s.offset >= b as u64 {
+            s.offset - ix.length
+        } else {
+            s.offset
+        };
+        out.extend_from_slice(&s.id.to_le_bytes());
+        out.extend_from_slice(&s.flags.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&off.to_le_bytes());
+        out.extend_from_slice(&s.length.to_le_bytes());
+    }
+    let tlen = 16 + 4 + 24 * dir.len() as u32 + 8;
+    out.extend_from_slice(&tlen.to_le_bytes());
+    out.extend_from_slice(&END_MAGIC);
+    out
+}
