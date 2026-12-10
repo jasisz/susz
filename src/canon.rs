@@ -261,16 +261,21 @@ impl Canon {
             x = self.pre[x as usize];
         }
         for &x in chain.iter().rev() {
-            match self.part(src, x) {
-                Part::Str(s) => {
-                    out.push(1);
-                    crate::format::put_varint(out, s.len() as u64);
-                    out.extend_from_slice(s);
-                }
-                Part::Num(k) => {
-                    out.push(2);
-                    crate::format::put_varint(out, k);
-                }
+            self.key_part(src, x, out);
+        }
+    }
+    /// Appends the last component of canonical name `c` as it is in its
+    /// INDEX key: `01 len bytes` or `02 value`.
+    pub fn key_part(&self, src: &[u8], c: u32, out: &mut Vec<u8>) {
+        match self.part(src, c) {
+            Part::Str(s) => {
+                out.push(1);
+                crate::format::put_varint(out, s.len() as u64);
+                out.extend_from_slice(s);
+            }
+            Part::Num(k) => {
+                out.push(2);
+                crate::format::put_varint(out, k);
             }
         }
     }

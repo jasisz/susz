@@ -1229,41 +1229,156 @@ fn give_back_names(cn: &mut crate::canon::Canon, canon: &mut Vec<u32>, dmeta: &m
 }
 
 // INDEX's name table: every declared name, sorted by key, front-coded.
+// A key is its name's components root first, each `01 len bytes` or
+// `02 value`; no component's bytes begin another's, so the keys in order
+// are the names' tree walked parent first, each one's children in the order
+// of their last components' bytes. The tree is the declared names and the
+// prefixes they have.
 fn name_table(cn: &crate::canon::Canon, canon: &[u32], dmeta: &[u32], stream: &[u8]) -> Vec<u8> {
-    let mut ix: Vec<u8> = Vec::new();
-    let mut arena: Vec<u8> = Vec::new();
-    let mut keys: Vec<(usize, usize, u32)> = Vec::new();
+    const NO: u32 = u32::MAX;
+    // (prefix, name, its declaration or NO): the declared names first
+    let mut tree: Vec<(u32, u32, u32)> = Vec::new();
+    let mut seen: Vec<u64> = vec![0; cn.count().div_ceil(64)];
     let mut q = 0usize;
     let mut di = 0u32;
     while q < dmeta.len() {
         let cnt = dmeta[q + 1] as usize;
         for &nm in &dmeta[q + 2..q + 2 + cnt] {
             let c = canon[nm as usize];
-            let start = arena.len();
-            cn.key(stream, c, &mut arena);
-            keys.push((start, arena.len(), di));
+            seen[c as usize / 64] |= 1 << (c % 64);
+            tree.push((cn.pre[c as usize], c, di));
         }
         q += 2 + cnt;
         di += 1;
     }
-    let key = |k: &(usize, usize, u32)| &arena[k.0..k.1];
-    keys.sort_unstable_by(|a, b| key(a).cmp(key(b)));
-    format::put_varint(&mut ix, keys.len() as u64);
-    let mut last: &[u8] = &[];
-    for k in &keys {
-        let cur = key(k);
-        let shared = last
-            .iter()
-            .zip(cur.iter())
-            .take_while(|(x, y)| x == y)
-            .count();
-        format::put_varint(&mut ix, shared as u64);
-        format::put_varint(&mut ix, (cur.len() - shared) as u64);
-        ix.extend_from_slice(&cur[shared..]);
-        format::put_varint(&mut ix, k.2 as u64);
-        last = cur;
+    let keys = tree.len();
+    for i in 0..keys {
+        let mut x = tree[i].0;
+        while x != crate::canon::ANON && seen[x as usize / 64] & 1 << (x % 64) == 0 {
+            seen[x as usize / 64] |= 1 << (x % 64);
+            let p = cn.pre[x as usize];
+            tree.push((p, x, NO));
+            x = p;
+        }
+    }
+    drop(seen);
+    // each one's last component's bytes, its first 8 big-endian beside
+    // (zeros after fewer: they order the components or tie)
+    let mut parts: Vec<u8> = Vec::new();
+    let mut nodes: Vec<Node> = Vec::with_capacity(tree.len());
+    for &(pre, x, d) in &tree {
+        let at = parts.len();
+        cn.key_part(stream, x, &mut parts);
+        let p = &parts[at..];
+        let mut h = [0u8; 8];
+        let k = p.len().min(8);
+        h[..k].copy_from_slice(&p[..k]);
+        nodes.push(Node {
+            head: u64::from_be_bytes(h),
+            pre,
+            x,
+            at,
+            d,
+        });
+    }
+    drop(tree);
+    // siblings together, in the order of their last components
+    let part = |n: &Node| key_part_at(&parts, n.at);
+    nodes.sort_unstable_by(|a, b| {
+        (a.pre, a.head)
+            .cmp(&(b.pre, b.head))
+            .then_with(|| part(a).cmp(part(b)))
+    });
+    // each one's children: where they start and end in the order
+    let mut pos: Vec<u32> = vec![NO; cn.count()];
+    for (i, n) in nodes.iter().enumerate() {
+        pos[n.x as usize] = i as u32;
+    }
+    let mut kids: Vec<(u32, u32)> = vec![(0, 0); nodes.len()];
+    let mut roots = (0u32, 0u32);
+    let mut i = 0usize;
+    while i < nodes.len() {
+        let p = nodes[i].pre;
+        let mut j = i + 1;
+        while j < nodes.len() && nodes[j].pre == p {
+            j += 1;
+        }
+        if p == crate::canon::ANON {
+            roots = (i as u32, j as u32);
+        } else {
+            kids[pos[p as usize] as usize] = (i as u32, j as u32);
+        }
+        i = j;
+    }
+    drop(pos);
+    let mut ix: Vec<u8> = Vec::new();
+    format::put_varint(&mut ix, keys as u64);
+    // the key being walked, the last one written, how far they agree
+    let mut cur: Vec<u8> = Vec::new();
+    let mut last: Vec<u8> = Vec::new();
+    let mut same = 0usize;
+    // per level: the next sibling, the end of the siblings, the key's length above
+    let mut stack: Vec<(u32, u32, usize)> = vec![(roots.0, roots.1, 0)];
+    while let Some(top) = stack.last_mut() {
+        if top.0 == top.1 {
+            stack.pop();
+            continue;
+        }
+        let (i, base) = (top.0 as usize, top.2);
+        top.0 += 1;
+        let n = &nodes[i];
+        cur.truncate(base);
+        cur.extend_from_slice(part(n));
+        if same >= base {
+            same = base;
+            while same < cur.len() && same < last.len() && cur[same] == last[same] {
+                same += 1;
+            }
+        }
+        if n.d != NO {
+            format::put_varint(&mut ix, same as u64);
+            format::put_varint(&mut ix, (cur.len() - same) as u64);
+            ix.extend_from_slice(&cur[same..]);
+            format::put_varint(&mut ix, n.d as u64);
+            last.truncate(same);
+            last.extend_from_slice(&cur[same..]);
+            same = cur.len();
+        }
+        let (lo, hi) = kids[i];
+        if lo < hi {
+            stack.push((lo, hi, cur.len()));
+        }
     }
     ix
+}
+
+// A name of INDEX's name table's tree: the first 8 bytes of its last
+// component, its prefix, itself, where its last component is, the
+// declaration declaring it (or none).
+struct Node {
+    head: u64,
+    at: usize,
+    pre: u32,
+    x: u32,
+    d: u32,
+}
+
+// The key component (`01 len bytes` or `02 value`) at p[at..].
+fn key_part_at(p: &[u8], at: usize) -> &[u8] {
+    let (mut i, mut v, mut sh) = (at + 1, 0u64, 0);
+    loop {
+        let b = p[i];
+        i += 1;
+        v |= ((b & 127) as u64) << sh;
+        if b < 128 {
+            break;
+        }
+        sh += 7;
+    }
+    if p[at] == 1 {
+        i += v as usize;
+    }
+    &p[at..i]
 }
 
 // The parts of an expression record of xbuf at off: expression children,
