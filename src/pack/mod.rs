@@ -12,6 +12,10 @@ mod par;
 pub(crate) mod pk;
 mod write;
 
+// Keep the read buffer small enough to parse while hot. Both readers
+// grow it for a line that doesn't fit.
+const READ_CHUNK: usize = 512 << 10;
+
 // Phase timers, printed to stderr when SUSZ_TIMES is set.
 pub(crate) struct Times(Option<std::time::Instant>);
 impl Times {
@@ -300,7 +304,7 @@ fn read(input: &str, opts: &Options) -> R<(pk::Pk, bool)> {
     }
     let mut pk = pk::Pk::new(size);
     pk.reserve_all(size);
-    lines::read_file(input, &mut pk, 16 << 20)?;
+    lines::read_file(input, &mut pk, READ_CHUNK)?;
     pk.finish();
     Ok((pk, false))
 }

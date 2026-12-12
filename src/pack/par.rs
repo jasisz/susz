@@ -10,19 +10,18 @@
 // declarations, names made canonical.
 
 use super::lines::{Reader, PAD};
-use super::pk::{note_segs, rv, Pk, FLAG, MAIN, NONE, SEG};
+use super::pk::{note_segs, rv, Pk, MAIN, NONE, SEG};
 use super::{cant, R};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::FileExt;
 
-struct SendPtr(*mut u8, *mut u32, *mut u32, *mut u32);
+struct SendPtr(*mut u8, *mut u32, *mut u16);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
 fn parse_range(path: &str, from: u64, to: u64, pk: &mut Pk) -> R<()> {
     let f = std::fs::File::open(path).map_err(|e| cant!("cannot read {path}: {e}"))?;
-    let chunk = 16usize << 20;
-    let mut ch = chunk;
+    let mut ch = super::READ_CHUNK;
     let mut buf: Vec<u8> = vec![0; ch + PAD];
     let mut have = 0usize;
     let mut pos = from;
@@ -124,19 +123,13 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
         cuts.push(c.max(*cuts.last().unwrap()));
     }
     cuts.push(size);
-    // one allocation of the k, a and b columns for all
+    // one allocation of the k and a columns for all
     let cap = size as usize / 16 + 16;
     let mut ck: Vec<u8> = Vec::with_capacity(cap);
     let mut ca: Vec<u32> = Vec::with_capacity(cap);
-    let mut cb: Vec<u32> = Vec::with_capacity(cap);
     // the owners too, each worker filling its own expressions' slots
-    let mut owner: Vec<u32> = Vec::with_capacity(cap);
-    let colp = SendPtr(
-        ck.as_mut_ptr(),
-        ca.as_mut_ptr(),
-        cb.as_mut_ptr(),
-        owner.as_mut_ptr(),
-    );
+    let mut owner: Vec<u16> = Vec::with_capacity(cap);
+    let colp = SendPtr(ck.as_mut_ptr(), ca.as_mut_ptr(), owner.as_mut_ptr());
     let colp = &colp;
     let needs_flags = pk.needs_flags;
     let results: Vec<R<Pk>> = std::thread::scope(|sc| {
@@ -148,14 +141,14 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
                     w.needs_flags = needs_flags;
                     w.kp = colp.0;
                     w.ap = colp.1;
-                    w.bp = colp.2;
+                    w.cols.extra = Vec::with_capacity((to - from) as usize / 16 + 2);
                     w.colcap = cap as u64;
                     parse_range(path, from, to, &mut w)?;
                     if !w.er.floating {
                         let (a, b) = (w.er.first as usize, w.exprs as usize);
                         if a <= b && b <= cap {
                             unsafe {
-                                std::slice::from_raw_parts_mut(colp.3.add(a), b - a).fill(NONE);
+                                std::slice::from_raw_parts_mut(colp.2.add(a), b - a).fill(NONE);
                             }
                         }
                     }
@@ -208,12 +201,15 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
     unsafe {
         ck.set_len(n);
         ca.set_len(n);
-        cb.set_len(n);
     }
     pk.cols.k = ck;
     pk.cols.a = ca;
-    pk.cols.b = cb;
-    pk.cols.names = Vec::with_capacity(ws.iter().map(|w| w.cols.names.len()).sum());
+    // The first worker usually has room for all the extra words. Keep
+    // its prefix in place instead of copying it at the peak.
+    pk.cols.extra = std::mem::take(&mut ws[0].cols.extra);
+    pk.cols
+        .extra
+        .reserve_exact(ws.iter().map(|w| w.cols.extra.len()).sum());
     pk.cols.x = Vec::with_capacity(ws.iter().map(|w| w.cols.x.len()).sum());
     pk.cols.loffs = Vec::with_capacity(ws.iter().map(|w| w.cols.loffs.len()).sum());
     let mut decls = 0u32;
@@ -223,7 +219,7 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
         dmeta.extend_from_slice(&w.dmeta);
         let c = std::mem::take(&mut w.cols);
         let base = pk.cols.x.len() as u64;
-        pk.cols.names.extend_from_slice(&c.names);
+        pk.cols.extra.extend_from_slice(&c.extra);
         pk.cols.x.extend_from_slice(&c.x);
         pk.cols.loffs.extend(c.loffs.iter().map(|o| o + base));
         c.give_back();
@@ -284,14 +280,11 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
                         }
                         1 => {
                             let e = rv(s, &mut p) as usize;
-                            owner[e] = MAIN | (owner[e] & FLAG);
+                            owner[e] = MAIN;
                         }
                         2 => {
                             let e = rv(s, &mut p) as usize;
-                            let x = owner[e];
-                            let w = x & !FLAG;
-                            let nw = if w == NONE || w == di { di } else { MAIN };
-                            owner[e] = nw | (x & FLAG);
+                            pk.wide.seed(&mut owner[e], e, di, &segs);
                         }
                         _ => break,
                     }
