@@ -901,7 +901,7 @@ impl State {
             levels: 1,
             exprs: 0,
             decls: 0,
-            canon: Canon::new(),
+            canon: Canon::reader(cap(counts[0], 3)),
             name_canon,
             canon_decl: vec![NONE],
             frontier: [Vec::new(), Vec::new(), Vec::new()],
@@ -953,6 +953,62 @@ const HIGH: u64 = 0x8080_8080_8080_8080;
 /// path is shorter than that), so a load never needs a bounds check. The
 /// bytes may run past the section: the caller checks where the record ends.
 const WIN: usize = 72;
+
+// Two positive, minimal distances of an application in one word.
+// The high bits of eight input bytes pick the first two terminators.
+// If there are fewer than two, zero masks force the ordinary fallback.
+// MAIN only: a block also has to resolve frontier references.
+struct Pair {
+    first: u64,
+    second: u64,
+    shift: u8,
+    end: u8,
+}
+static PAIRS: [Pair; 256] = {
+    let mut table = [const {
+        Pair {
+            first: 0,
+            second: 0,
+            shift: 0,
+            end: 0,
+        }
+    }; 256];
+    let mut i = 0;
+    while i < 256 {
+        let stops = !(i as u8);
+        let a = stops.trailing_zeros() + 1;
+        let b = (stops & stops.wrapping_sub(1)).trailing_zeros() + 1;
+        if b <= 8 {
+            table[i] = Pair {
+                first: (1 << (7 * a)) - 1,
+                second: (1 << (7 * (b - a))) - 1,
+                shift: (7 * a) as u8,
+                end: (1 + b) as u8,
+            };
+        }
+        i += 1;
+    }
+    table
+};
+
+#[inline(always)]
+fn app_pair(win: &[u8; WIN], o: &mut usize) -> Option<(u64, u64)> {
+    let w = u64::from_le_bytes(win[1..9].try_into().unwrap());
+    // Shift bit 7 of byte i up by 7 * (7 - i), into bit i of the top
+    // byte. The other products land outside it.
+    let index = (w & HIGH).wrapping_mul(0x0002_0408_1020_4081) >> 56;
+    let p = &PAIRS[index as usize];
+    let x = payload(w);
+    let a = x & p.first;
+    let b = (x >> p.shift) & p.second;
+    // Both final groups must be nonzero: a back distance is positive
+    // and its encoding must be minimal.
+    if (a <= p.first >> 7) | (b <= p.second >> 7) {
+        return None;
+    }
+    *o = p.end as usize;
+    Some((a, b))
+}
 
 /// A varint of at most 8 bytes at offset `o` of a window, minimal.
 #[inline(always)]
@@ -1017,11 +1073,16 @@ fn word_varint(w: u64, p: &mut usize) -> Option<u64> {
     } else {
         w & ((1u64 << (8 * n)) - 1)
     };
-    let x = (x & 0x007f_007f_007f_007f) | ((x & 0x7f00_7f00_7f00_7f00) >> 1);
-    let x = (x & 0x0000_3fff_0000_3fff) | ((x & 0x3fff_0000_3fff_0000) >> 2);
-    let x = (x & 0x0fff_ffff) | ((x & 0x0fff_ffff_0000_0000) >> 4);
     *p += n as usize;
-    Some(x)
+    Some(payload(x))
+}
+
+// Concatenate the eight 7-bit groups from low to high.
+#[inline(always)]
+fn payload(w: u64) -> u64 {
+    let x = (w & 0x007f_007f_007f_007f) | ((w & 0x7f00_7f00_7f00_7f00) >> 1);
+    let x = (x & 0x0000_3fff_0000_3fff) | ((x & 0x3fff_0000_3fff_0000) >> 2);
+    (x & 0x0fff_ffff) | ((x & 0x0fff_ffff_0000_0000) >> 4)
 }
 
 impl<'a> Cur<'a> {
@@ -2303,8 +2364,8 @@ impl<'a> Main<'a> {
         let mut o = 1;
         let e = match win[0] {
             10 => {
-                let f = Self::fback(exprs, fw(win, &mut o)?)?;
-                Expr::App(f, Self::fback(exprs, fw(win, &mut o)?)?)
+                let (f, a) = app_pair(win, &mut o)?;
+                Expr::App(Self::fback(exprs, f)?, Self::fback(exprs, a)?)
             }
             tag @ (11 | 12) => {
                 let bi = win[1];
@@ -2704,6 +2765,33 @@ pub fn verify_two_pass(bytes: &[u8]) -> Outcome {
 mod tests {
     use super::*;
     use crate::vectors::{build, Vector, Want, BASE};
+
+    #[test]
+    fn application_pair_matches_checked_varints() {
+        // Every possible pattern of continuation bits, including a
+        // missing terminator, a zero distance and a nonminimal last byte.
+        for bits in 0u32..256 {
+            for fill in [1, 0x7f, 0x35] {
+                for zero in 0..=8 {
+                    let mut win = [0; WIN];
+                    win[0] = 10;
+                    for i in 0..8 {
+                        win[i + 1] = (((bits >> i) & 1) << 7) as u8
+                            | if zero == i { 0 } else { fill ^ (i as u8 * 3) };
+                    }
+                    let mut end = 1;
+                    let want = (|| {
+                        let a = format::get_varint(&win, &mut end, 9).ok()?;
+                        let b = format::get_varint(&win, &mut end, 9).ok()?;
+                        (a != 0 && b != 0).then_some((a, b, end))
+                    })();
+                    let mut pos = 1;
+                    let got = app_pair(&win, &mut pos).map(|(a, b)| (a, b, pos));
+                    assert_eq!(got, want, "{:02x?}", &win[1..9]);
+                }
+            }
+        }
+    }
 
     fn outcome_with(exprs: u64, length: u64) -> Failure {
         let src = BASE.replace(
