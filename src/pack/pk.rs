@@ -10,9 +10,100 @@ use super::{cant, inv, R};
 use crate::canon::Canon;
 use std::collections::HashMap;
 
-pub const NONE: u32 = 0x3FFF_FFFF;
-pub const MAIN: u32 = 1 << 30;
-pub const FLAG: u32 = 1 << 31;
+// Before the walk: MAIN, NONE or one plus a declaration relative to
+// the expression's segment. FLAG records a reference from a proof.
+pub const MAIN: u16 = 0;
+pub const NONE: u16 = 0x7fff;
+pub const FLAG: u16 = 0x8000;
+
+// The high codes index a short vector per PAGE expressions. At most two
+// pushes per expression: one distant owner on leaving NONE, then one
+// large block position when the walk replaces the owner.
+const PAGE: usize = 1024;
+const CODES: u16 = 2 * PAGE as u16;
+pub const FAR: u16 = NONE - CODES;
+pub const LONG: u16 = u16::MAX - CODES + 1;
+#[derive(Default)]
+pub struct Wide(Vec<Vec<u32>>);
+
+impl Wide {
+    #[inline(never)]
+    pub fn put(&mut self, i: usize, v: u32) -> u16 {
+        let p = i / PAGE;
+        if p >= self.0.len() {
+            self.0.resize_with(p + 1, Vec::new);
+        }
+        let page = &mut self.0[p];
+        assert!(page.len() < CODES as usize);
+        let at = page.len() as u16;
+        page.push(v);
+        at
+    }
+
+    pub fn get(&self, i: usize, code: u16) -> u32 {
+        self.0[i / PAGE][code as usize]
+    }
+
+    pub fn seed(&mut self, x: &mut u16, i: usize, di: u32, segs: &[SegStart]) {
+        let s = i / SEG as usize;
+        let base = if s == 0 { 0 } else { segs[s - 1].di };
+        *x = self.mark(*x, i, di, base);
+    }
+
+    // Merge the previous candidate and the incoming owner. The caller
+    // sets FLAG when propagating from a proof. Two different owners
+    // always make a MAIN item, even if their low bits coincide.
+    #[inline(always)]
+    pub fn mark(&mut self, x: u16, i: usize, di: u32, base: u32) -> u16 {
+        let old = x & !FLAG;
+        let delta = di + 1 - base;
+        if delta.min(old as u32) >= FAR as u32 {
+            self.mark_far(old, i, di)
+        } else if old == NONE || old as u32 == delta {
+            delta as u16
+        } else {
+            MAIN
+        }
+    }
+
+    #[cold]
+    fn mark_far(&mut self, old: u16, i: usize, di: u32) -> u16 {
+        if old == NONE {
+            FAR + self.put(i, di)
+        } else if self.get(i, old - FAR) == di {
+            old
+        } else {
+            MAIN
+        }
+    }
+}
+
+#[test]
+fn owner_exceptions_do_not_alias() {
+    let mut wide = Wide::default();
+    let base = 100_000;
+    let near = base + FAR as u32 - 2;
+    let far = near + 1;
+    assert_eq!(wide.mark(NONE, 0, near, base), FAR - 1);
+    for i in 0..PAGE {
+        let code = wide.mark(NONE, i, far, base);
+        assert_eq!(code, FAR + i as u16);
+        assert_eq!(wide.mark(code | FLAG, i, far, base), code);
+        assert_eq!(wide.mark(code, i, far + 65536, base), MAIN);
+        assert_eq!(wide.mark(code, i, near, base), MAIN);
+        assert_eq!(wide.mark(FAR - 1, i, far, base), MAIN);
+        assert_eq!(wide.mark(MAIN, i, far, base), MAIN);
+    }
+    // The slot indexes a different vector on the next page.
+    assert_eq!(wide.mark(NONE, PAGE, far + 1, base), FAR);
+    assert_eq!(wide.get(PAGE, 0), far + 1);
+    for i in 0..PAGE {
+        assert_eq!(wide.get(i, i as u16), far);
+        let pos = u32::MAX - i as u32;
+        let code = LONG + wide.put(i, pos);
+        assert_eq!(wide.get(i, code - LONG), pos);
+    }
+}
 
 #[inline(always)]
 pub fn wv(out: &mut Vec<u8>, mut v: u64) {
@@ -200,17 +291,31 @@ pub fn note_segs(
 
 // Expressions are numbered below 2^32 - 1, as the format allows.
 pub const MAX_EXPRS: u32 = u32::MAX;
-// The expressions in columns, by id. k holds the kind (0, a leaf: any
-// expression that is not an application or a binder), a and b the children
-// of an application or binder. names holds each binder's name in turn. A
-// leaf's record (as section 9 writes it, with absolute ids) is in x, at
-// loffs, in turn.
+
+// Most applications and binders use the preceding expression. Keep the
+// other child in a, and say which child was implicit in k. If neither was
+// the predecessor, keep the left in a and the right in extra. No id loses
+// a bit. The walk back does not care about left vs right.
+pub const PREV_LEFT: u8 = 0x40;
+pub const BOTH_EXPLICIT: u8 = 0x80;
+
+#[inline(always)]
+pub fn pack_pair(e: u32, kind: u8, left: u32, right: u32) -> (u8, u32) {
+    let prev = e.wrapping_sub(1);
+    let swap = left == prev;
+    let both = !swap && right != prev;
+    let k = kind | (swap as u8 * PREV_LEFT) | (both as u8 * BOTH_EXPLICIT);
+    (k, if swap { right } else { left })
+}
+
+// k and a are indexed by expression id. In expression order, extra holds
+// a binder's name (if any), then the right child (if BOTH_EXPLICIT). Kind 0 is a
+// leaf: its record with absolute ids is in x at the next offset in loffs.
 #[derive(Default)]
 pub struct Cols {
     pub k: Vec<u8>,
     pub a: Vec<u32>,
-    pub b: Vec<u32>,
-    pub names: Vec<u32>,
+    pub extra: Vec<u32>,
     pub x: Vec<u8>,
     pub loffs: Vec<u64>,
 }
@@ -220,8 +325,7 @@ impl Cols {
         use super::give_back;
         give_back(self.k);
         give_back(self.a);
-        give_back(self.b);
-        give_back(self.names);
+        give_back(self.extra);
         give_back(self.x);
         give_back(self.loffs);
     }
@@ -242,14 +346,13 @@ pub struct Pk {
     pub decls: u32,
     pub run: u32,
     pub stream: Vec<u8>,
-    // the expressions read: k, a and b written at the expression's id
-    // through kp, ap and bp, room for colcap (one allocation for every
+    // the expressions read: k and a written at the expression's id
+    // through kp and ap, room for colcap (one allocation for every
     // expression the file can hold; workers share one and write at global
     // ids); the other columns are a worker's own until merged
     pub cols: Cols,
     pub kp: *mut u8,
     pub ap: *mut u32,
-    pub bp: *mut u32,
     pub colcap: u64,
     // a leaf record being built
     pub xbuf: Vec<u8>,
@@ -257,7 +360,8 @@ pub struct Pk {
     pub cn: Canon,
     // canon and cn are still to be made from the stream (read in parallel)
     pub canon_later: bool,
-    pub owner: Vec<u32>,
+    pub owner: Vec<u16>,
+    pub wide: Wide,
     pub meta: Vec<u8>,
     // the header's format.version is 3.2.x: every inductive type must carry
     // its flags
@@ -305,7 +409,6 @@ impl Pk {
             cols: Cols::default(),
             kp: std::ptr::null_mut(),
             ap: std::ptr::null_mut(),
-            bp: std::ptr::null_mut(),
             colcap: 0,
             xbuf: Vec::with_capacity(1024),
             canon: {
@@ -316,6 +419,7 @@ impl Pk {
             cn: Canon::new(),
             canon_later: false,
             owner: Vec::new(),
+            wide: Wide::default(),
             meta: Vec::new(),
             needs_flags: false,
             worker: false,
@@ -408,10 +512,9 @@ impl Pk {
         let cap = size / 16 + 16;
         self.cols.k = Vec::with_capacity(cap);
         self.cols.a = Vec::with_capacity(cap);
-        self.cols.b = Vec::with_capacity(cap);
+        self.cols.extra = Vec::with_capacity(cap);
         self.kp = self.cols.k.as_mut_ptr();
         self.ap = self.cols.a.as_mut_ptr();
-        self.bp = self.cols.b.as_mut_ptr();
         self.colcap = cap as u64;
         self.owner = Vec::with_capacity(cap);
     }
@@ -424,7 +527,6 @@ impl Pk {
         unsafe {
             self.cols.k.set_len(self.exprs as usize);
             self.cols.a.set_len(self.exprs as usize);
-            self.cols.b.set_len(self.exprs as usize);
         }
     }
 
@@ -463,27 +565,27 @@ impl Pk {
         unsafe {
             self.cols.k.set_len(n);
             self.cols.a.set_len(n);
-            self.cols.b.set_len(n);
         }
         self.cols.k.reserve_exact(cap - n);
         self.cols.a.reserve_exact(cap - n);
-        self.cols.b.reserve_exact(cap - n);
         self.kp = self.cols.k.as_mut_ptr();
         self.ap = self.cols.a.as_mut_ptr();
-        self.bp = self.cols.b.as_mut_ptr();
         self.colcap = cap as u64;
         Ok(())
     }
     #[inline(always)]
     fn new_expr(&mut self, ie: u64, k: u32, a: u32, b: u32) -> R<()> {
         let e = self.begin(ie)?;
+        let (tag, child) = pack_pair(e, (k & 15) as u8, a, b);
         unsafe {
-            self.kp.add(e as usize).write((k & 15) as u8);
-            self.ap.add(e as usize).write(a);
-            self.bp.add(e as usize).write(b);
+            self.kp.add(e as usize).write(tag);
+            self.ap.add(e as usize).write(child);
         }
         if k & 15 >= 2 {
-            self.cols.names.push(k >> 4);
+            self.cols.extra.push(k >> 4);
+        }
+        if tag & BOTH_EXPLICIT != 0 {
+            self.cols.extra.push(b);
         }
         Ok(())
     }
@@ -492,7 +594,6 @@ impl Pk {
         unsafe {
             self.kp.add(e as usize).write(0);
             self.ap.add(e as usize).write(0);
-            self.bp.add(e as usize).write(0);
         }
         self.cols.loffs.push(self.cols.x.len() as u64);
         self.cols.x.extend_from_slice(&self.xbuf);
@@ -766,23 +867,16 @@ impl Pk {
         for &(e, val) in self.drefs.iter() {
             let x = &mut self.owner[e as usize];
             if val {
-                let w = *x & !FLAG;
-                let nw = if w == NONE {
-                    di
-                } else if w == di {
-                    w
-                } else {
-                    MAIN
-                };
-                *x = nw | (*x & FLAG);
+                self.wide.seed(x, e as usize, di, &self.segs);
             } else {
-                *x = MAIN | (*x & FLAG);
+                *x = MAIN;
             }
         }
         self.decls = di + 1;
     }
     fn check_decls(&self) -> R<()> {
-        if self.decls >= NONE - 1 {
+        // Keep the packer's previous declaration limit independent of the slot width.
+        if self.decls >= 0x3fff_fffe {
             return Err(cant!("too many declarations for this packer"));
         }
         Ok(())

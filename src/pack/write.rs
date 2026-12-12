@@ -1,15 +1,13 @@
 // The walk back (owners, numbers, the frontier's items) and the writer of
 // the canonical layout (spec section 9).
 //
-// The walk back leaves in each expression's owner slot a number counted
-// backwards: for an expression in MAIN, how many MAIN expressions come after
-// it; for one in a block, how many of its block's expressions come after it.
-// A reference from e to c is then the difference of their slots in both
-// cases, so the forward writing needs nothing written before it and is cut
-// into segments written on several workers; the main thread joins their
-// output in order.
+// Visiting an expression replaces its owner with its reverse position in
+// MAIN or in its theorem's block. For MAIN we keep a base every 65536 ids,
+// so the difference fits a u16. Proof positions use all 16 bits, with a
+// full-width exception for long proofs. A child of a proof is in MAIN iff
+// it is in the frontier. The workers need no numbers from earlier writes.
 
-use super::pk::{rv, wv, Pk, FLAG, MAIN, NONE};
+use super::pk::{rv, wv, Pk, Wide, BOTH_EXPLICIT, FAR, FLAG, LONG, MAIN, NONE, PREV_LEFT, SEG};
 use super::{cant, inv, Stats, R};
 use crate::format;
 use std::collections::HashMap;
@@ -19,8 +17,8 @@ const UNUSED: u32 = u32::MAX;
 const USED: u32 = u32::MAX - 1;
 // the bit of a k column entry the walk back sets on a frontier item
 const KFLAG: u8 = 0x20;
-// the bit of a block expression's slot after the walk back (below 2^31 expressions)
-const BLOCK: u32 = 1 << 31;
+const GROUP: usize = 1 << 16;
+const _: () = assert!(SEG as usize % GROUP == 0);
 
 struct Sink<'w, W: Write> {
     w: &'w mut W,
@@ -156,11 +154,9 @@ struct SegOut {
 // What the workers read: the columns, the owner slots as the walk back left
 // them, the frontier items' bits, the stream.
 struct Ctx<'a> {
-    ow: *const u32,
+    ow: *const u16,
     k: *const u8,
     a: *const u32,
-    b: *const u32,
-    nm: *const u32,
     lo: *const u64,
     // per 32 expressions: frontier items before them (high half), and which
     // of them are frontier items (low half)
@@ -172,17 +168,34 @@ struct Ctx<'a> {
     name_f: &'a [u32],
     level_f: &'a [u32],
     mm: u32,
-    top: u32,
+    main_base: &'a [u32],
+    wide: &'a Wide,
     segs: &'a [Seg],
     // the buffers of segments already joined, for the next ones
     pool: std::sync::Mutex<Vec<SegOut>>,
     // columns given back once a segment is written
     kcol: &'a [u8],
     acol: &'a [u32],
-    bcol: &'a [u32],
-    ncol: &'a [u32],
+    extra: &'a [u32],
 }
 unsafe impl Sync for Ctx<'_> {}
+
+impl Ctx<'_> {
+    #[inline(always)]
+    unsafe fn main_position(&self, i: u32) -> u32 {
+        self.main_base[i as usize / GROUP] + *self.ow.add(i as usize) as u32
+    }
+
+    #[inline(always)]
+    unsafe fn proof_position<const LARGE: bool>(&self, i: u32) -> u32 {
+        let v = *self.ow.add(i as usize);
+        if LARGE && v >= LONG {
+            self.wide.get(i as usize, v - LONG)
+        } else {
+            v as u32
+        }
+    }
+}
 
 pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     let mut tm = super::Times::new();
@@ -212,7 +225,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     let mut level_f: Vec<u32> = vec![UNUSED; pk.levels as usize];
     let mut cols = std::mem::take(&mut pk.cols);
     let mut chk: R<()> = Ok(());
-    if cols.k.len() != n || cols.a.len() != n || cols.b.len() != n || pk.owner.len() != n {
+    if cols.k.len() != n || cols.a.len() != n || pk.owner.len() != n {
         chk = Err(cant!("internal: expression counts disagree"));
     }
     // the segments: where the reading saw each SEG-th expression start
@@ -262,8 +275,9 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     // reaches it (through expressions T owns); every other one is in MAIN.
     // Children of owned expressions get FLAG: those in MAIN are frontier items.
     // It stops at each segment's start to note where the columns are there.
-    // block expressions' slots get the top bit when no count can reach it
-    let top = if n <= 1 << 31 { BLOCK } else { 0 };
+    let mut main_base = vec![0u32; n.div_ceil(GROUP)];
+    let wide = &mut pk.wide;
+    let bases: Vec<u32> = segs.iter().map(|s| s.di).collect();
     let (owp, kvp) = (pk.owner.as_mut_ptr(), cols.k.as_mut_ptr());
     let (names_res, walked) = std::thread::scope(|sc| {
         let h = names_in
@@ -273,43 +287,57 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
             unsafe {
                 let mut wk = Wk {
                     ow: owp,
+                    wide,
+                    bases: &bases,
+                    base: 0,
                     kv: kvp,
                     av: cols.a.as_ptr(),
-                    bv: cols.b.as_ptr(),
-                    nmv: cols.names.as_ptr(),
+                    extra: &cols.extra,
                     fw: fw.as_mut_ptr(),
-                    ni: cols.names.len(),
+                    ni: cols.extra.len(),
                     li: cols.loffs.len(),
                     m: 0,
                 };
                 let mut e = n;
                 for sg in segs.iter_mut().rev() {
-                    let lo = sg.e0 as usize;
-                    while e > lo {
-                        let v = *wk.ow.add(e - 1) & !FLAG;
-                        e = if v >= NONE {
-                            walk_main(&mut wk, e, lo, &cols.x, &cols.loffs)
-                        } else {
-                            let c = walk_owned(
-                                &mut wk,
-                                e,
-                                lo,
-                                v,
-                                size[v as usize],
-                                top,
-                                &cols.x,
-                                &cols.loffs,
-                                &mut name_f,
-                                &mut level_f,
-                            );
-                            size[v as usize] = c.1;
-                            runs.push(Run {
-                                start: c.0 as u32,
-                                end: e as u32,
-                                o: v,
-                            });
-                            c.0
-                        };
+                    // GROUP divides SEG. At most GROUP - 1 MAIN items
+                    // can follow any one item within its own group.
+                    while e > sg.e0 as usize {
+                        let group = (e - 1) / GROUP;
+                        let lo = group * GROUP;
+                        wk.base = wk.m;
+                        main_base[group] = wk.m;
+                        while e > lo {
+                            let code = *wk.ow.add(e - 1) & !FLAG;
+                            e = if code == MAIN || code == NONE {
+                                walk_main(&mut wk, e, lo, &cols.x, &cols.loffs)
+                            } else {
+                                let v = if code >= FAR {
+                                    wk.wide.get(e - 1, code - FAR)
+                                } else {
+                                    sg.di + code as u32 - 1
+                                };
+                                let (start, count) = walk_owned(
+                                    &mut wk,
+                                    e,
+                                    lo,
+                                    v,
+                                    size[v as usize],
+                                    code,
+                                    &cols.x,
+                                    &cols.loffs,
+                                    &mut name_f,
+                                    &mut level_f,
+                                );
+                                size[v as usize] = count;
+                                runs.push(Run {
+                                    start: start as u32,
+                                    end: e as u32,
+                                    o: v,
+                                });
+                                start
+                            };
+                        }
                     }
                     sg.sn = wk.ni;
                     sg.sl = wk.li;
@@ -393,8 +421,6 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
             ow: pk.owner.as_ptr(),
             k: cols.k.as_ptr(),
             a: cols.a.as_ptr(),
-            b: cols.b.as_ptr(),
-            nm: cols.names.as_ptr(),
             lo: cols.loffs.as_ptr(),
             fw: fw.as_ptr(),
             x: &cols.x,
@@ -404,12 +430,12 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
             name_f: &name_f,
             level_f: &level_f,
             mm,
-            top,
+            main_base: &main_base,
+            wide: &pk.wide,
             segs: &segs,
             kcol: &cols.k,
             acol: &cols.a,
-            bcol: &cols.b,
-            ncol: &cols.names,
+            extra: &cols.extra,
             pool: std::sync::Mutex::new(Vec::new()),
         };
         let mut join = |j: usize, so: SegOut| -> R<()> {
@@ -517,6 +543,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     drop(runs);
     cols.give_back();
     super::give_back(std::mem::take(&mut pk.owner));
+    drop(pk.wide);
     let mlen = sink.total - moff;
     let mut dir: Vec<(u16, u16, u64, u64)> = Vec::new();
     if flagged {
@@ -735,8 +762,8 @@ unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
                 out.push(18);
                 // MAIN expressions before this record
                 let mnext = (sg.m0 + st.mains) as u64;
-                let (ow, mm) = (cx.ow, cx.mm as u64);
-                let back = |c: u32| -> u64 { mnext + *ow.add(c as usize) as u64 + 1 - mm };
+                let mm = cx.mm as u64;
+                let back = |c: u32| -> u64 { mnext + cx.main_position(c) as u64 + 1 - mm };
                 let mut hole = usize::MAX;
                 out.push(if blocked { 6 } else { kind });
                 loop {
@@ -785,8 +812,7 @@ unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
     let (e0, e1) = (sg.e0 as usize, sg.e1 as usize);
     super::give_back_range(cx.kcol, e0, e1);
     super::give_back_range(cx.acol, e0, e1);
-    super::give_back_range(cx.bcol, e0, e1);
-    super::give_back_range(cx.ncol, sg.sn, st.sn);
+    super::give_back_range(cx.extra, sg.sn, st.sn);
     so
 }
 
@@ -836,7 +862,7 @@ unsafe fn exprs(cx: &Ctx, st: &mut St, end: u32, so: &mut SegOut) {
                 so.tail[rel] = ix;
                 st.last = o;
             }
-            if cx.top != 0 {
+            if cx.size[o as usize] > LONG as u32 {
                 owned_run::<true>(cx, st, stop, cx.size[o as usize], &mut so.arena);
             } else {
                 owned_run::<false>(cx, st, stop, cx.size[o as usize], &mut so.arena);
@@ -858,14 +884,16 @@ unsafe fn exprs(cx: &Ctx, st: &mut St, end: u32, so: &mut SegOut) {
 }
 
 // The walk back's columns and where it is in them.
-struct Wk {
-    ow: *mut u32,
+struct Wk<'a> {
+    ow: *mut u16,
+    wide: &'a mut Wide,
+    bases: &'a [u32],
+    base: u32,
     kv: *mut u8,
     av: *const u32,
-    bv: *const u32,
-    nmv: *const u32,
+    extra: &'a [u32],
     fw: *mut u64,
-    // the binder names and leaves before the expression reached
+    // the extra words and leaves before the expression reached
     ni: usize,
     li: usize,
     // expressions in MAIN
@@ -877,7 +905,7 @@ const PD: usize = 32;
 
 // A hint that *p is about to be read and written; never faults.
 #[inline(always)]
-unsafe fn prefetch(p: *const u32) {
+unsafe fn prefetch(p: *const u16) {
     #[cfg(target_arch = "aarch64")]
     std::arch::asm!("prfm pstl1keep, [{0}]", in(reg) p, options(nostack, preserves_flags, readonly));
     #[cfg(target_arch = "x86_64")]
@@ -886,14 +914,61 @@ unsafe fn prefetch(p: *const u32) {
     let _ = p;
 }
 
-// The children slots of expression i - PD (a leaf's a and b columns hold
-// something: the hint is only wasted).
+// The explicit child is the one likely to be far away. The predecessor
+// shares a cache line with the current expression most of the time.
 #[inline(always)]
-unsafe fn prefetch_children(ow: *const u32, av: *const u32, bv: *const u32, i: usize) {
+unsafe fn prefetch_child(ow: *const u16, av: *const u32, i: usize) {
     if i >= PD {
-        let j = i - PD;
-        prefetch(ow.wrapping_add(*av.add(j) as usize));
-        prefetch(ow.wrapping_add(*bv.add(j) as usize));
+        prefetch(ow.wrapping_add(*av.add(i - PD) as usize));
+    }
+}
+
+// Read the extra words in reverse order: a second child, then a binder name.
+#[inline(always)]
+fn walk_child(extra: &[u32], ni: &mut usize, i: usize, k: u8) -> u32 {
+    if k & BOTH_EXPLICIT != 0 {
+        *ni -= 1;
+        extra[*ni]
+    } else {
+        i as u32 - 1
+    }
+}
+
+// The writer has already consumed the binder name, if any. Restore the
+// order of children here only; the walk back marks both alike.
+#[inline(always)]
+fn read_pair(child: u32, extra: &[u32], sn: &mut usize, i: usize, k: u8) -> (u32, u32) {
+    let other = if k & BOTH_EXPLICIT != 0 {
+        let v = extra[*sn];
+        *sn += 1;
+        v
+    } else {
+        i as u32 - 1
+    };
+    if k & PREV_LEFT != 0 {
+        (other, child)
+    } else {
+        (child, other)
+    }
+}
+
+#[test]
+fn predecessor_on_either_side_and_full_width_ids() {
+    let e = u32::MAX - 1;
+    for (a, b) in [(e - 1, 0), (1, e - 1), (e - 1, e - 1), (e - 2, e - 3)] {
+        let (tag, child) = super::pk::pack_pair(e, 9, a, b);
+        assert_eq!(tag & 15, 9);
+        let words = [b];
+        let extra = &words[..usize::from(a != e - 1 && b != e - 1)];
+        let mut pos = extra.len();
+        let other = walk_child(extra, &mut pos, e as usize, tag);
+        assert_eq!(pos, 0);
+        assert!((child, other) == (a, b) || (child, other) == (b, a));
+        assert_eq!(
+            read_pair(child, extra, &mut pos, e as usize, tag | KFLAG),
+            (a, b)
+        );
+        assert_eq!(pos, extra.len());
     }
 }
 
@@ -903,16 +978,16 @@ unsafe fn prefetch_children(ow: *const u32, av: *const u32, bv: *const u32, i: u
 // left.
 #[inline(never)]
 unsafe fn walk_main(wk: &mut Wk, mut e: usize, lo: usize, xs: &[u8], loffs: &[u64]) -> usize {
-    let (ow, kv, av, bv, fw) = (wk.ow, wk.kv, wk.av, wk.bv, wk.fw);
+    let (ow, kv, av, extra, fw) = (wk.ow, wk.kv, wk.av, wk.extra, wk.fw);
     let (mut ni, mut li, mut m) = (wk.ni, wk.li, wk.m);
     while e > lo {
         let i = e - 1;
-        prefetch_children(ow, av, bv, i);
+        prefetch_child(ow, av, i);
         let x = *ow.add(i);
-        if x & !FLAG < NONE {
+        if x & !FLAG != MAIN && x & !FLAG != NONE {
             break;
         }
-        *ow.add(i) = m;
+        *ow.add(i) = (m - wk.base) as u16;
         m += 1;
         let kind = *kv.add(i);
         if x & FLAG != 0 {
@@ -920,13 +995,14 @@ unsafe fn walk_main(wk: &mut Wk, mut e: usize, lo: usize, xs: &[u8], loffs: &[u6
             *fw.add(i / 32) |= 1 << (i % 32);
         }
         if kind != 0 {
-            if kind >= 2 {
+            let other = walk_child(extra, &mut ni, i, kind);
+            if kind & 15 >= 2 {
                 ni -= 1;
             }
             let p1 = ow.add(*av.add(i) as usize);
-            *p1 = MAIN | (*p1 & FLAG);
-            let p2 = ow.add(*bv.add(i) as usize);
-            *p2 = MAIN | (*p2 & FLAG);
+            *p1 &= FLAG;
+            let p2 = ow.add(other as usize);
+            *p2 &= FLAG;
         } else {
             li -= 1;
             xchildren(
@@ -934,7 +1010,7 @@ unsafe fn walk_main(wk: &mut Wk, mut e: usize, lo: usize, xs: &[u8], loffs: &[u6
                 *loffs.get_unchecked(li) as usize,
                 |c| {
                     let p = ow.add(c as usize);
-                    *p = MAIN | (*p & FLAG);
+                    *p &= FLAG;
                 },
                 |_| {},
                 |_| {},
@@ -960,42 +1036,54 @@ unsafe fn walk_owned(
     lo: usize,
     o: u32,
     mut c: u32,
-    top: u32,
+    code: u16,
     xs: &[u8],
     loffs: &[u64],
     name_f: &mut [u32],
     level_f: &mut [u32],
 ) -> (usize, u32) {
-    let (ow, kv, av, bv, nmv) = (wk.ow, wk.kv, wk.av, wk.bv, wk.nmv);
+    let (ow, kv, av, extra) = (wk.ow, wk.kv, wk.av, wk.extra);
     let (mut ni, mut li) = (wk.ni, wk.li);
-    let mark = |c: u32| {
-        let p = ow.add(c as usize);
-        let w = *p & !FLAG;
-        let nw = if w == NONE || w == o { o } else { MAIN };
-        *p = nw | FLAG;
+    let wide = &mut *wk.wide;
+    let mark = |wide: &mut Wide, c: u32| {
+        let p = &mut *ow.add(c as usize);
+        let base = wk.bases[c as usize / SEG as usize];
+        *p = wide.mark(*p, c as usize, o, base) | FLAG;
     };
     while e > lo {
         let i = e - 1;
-        prefetch_children(ow, av, bv, i);
-        if *ow.add(i) & !FLAG != o {
+        prefetch_child(ow, av, i);
+        let next = *ow.add(i) & !FLAG;
+        // Different exception indices can denote the same theorem.
+        // Conversely, the same index on two pages may name different ones.
+        let same = if code < FAR {
+            next == code
+        } else {
+            (FAR..NONE).contains(&next) && wide.get(i, next - FAR) == o
+        };
+        if !same {
             break;
         }
-        *ow.add(i) = c | top;
+        if c >= LONG as u32 {
+            *ow.add(i) = LONG + wide.put(i, c);
+        } else {
+            *ow.add(i) = c as u16;
+        }
         c += 1;
         let kind = *kv.add(i);
         if kind != 0 {
-            mark(*av.add(i));
-            mark(*bv.add(i));
-            if kind >= 2 {
+            mark(wide, *av.add(i));
+            mark(wide, walk_child(extra, &mut ni, i, kind));
+            if kind & 15 >= 2 {
                 ni -= 1;
-                *name_f.get_unchecked_mut(*nmv.add(ni) as usize) = USED;
+                name_f[extra[ni] as usize] = USED;
             }
         } else {
             li -= 1;
             xchildren(
                 xs,
                 *loffs.get_unchecked(li) as usize,
-                mark,
+                |c| mark(wide, c),
                 |x| name_f[x as usize] = USED,
                 |l| level_f[l as usize] = USED,
             );
@@ -1011,7 +1099,7 @@ unsafe fn walk_owned(
 // 24 bytes each reserved).
 #[inline(never)]
 unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
-    let (ow, sk, sa, sb, snm, slo) = (cx.ow, cx.k, cx.a, cx.b, cx.nm, cx.lo);
+    let (sk, sa, extra, slo) = (cx.k, cx.a, cx.extra, cx.lo);
     let (mut e, mut sn, mut sl) = (st.e, st.sn, st.sl);
     let mut ob = out.as_mut_ptr();
     let mut op = ob.add(out.len());
@@ -1019,21 +1107,23 @@ unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
         let i = e as usize;
         let kx = *sk.add(i);
         let kind = (kx & 15) as u32;
-        let oe = *ow.add(i);
-        let mref = |c: u32| (*ow.add(c as usize) - oe) as u64;
+        let oe = cx.main_position(e);
+        let mref = |c: u32| (cx.main_position(c) - oe) as u64;
         match kind {
             1 => {
                 *op = 10;
-                op = pv(op.add(1), mref(*sa.add(i)));
-                op = pv(op, mref(*sb.add(i)));
+                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                op = pv(op.add(1), mref(a));
+                op = pv(op, mref(b));
             }
             2..=9 => {
                 *op = if kind < 6 { 11 } else { 12 };
                 *op.add(1) = ((kind - 2) & 3) as u8;
-                op = pv(op.add(2), *snm.add(sn) as u64);
+                op = pv(op.add(2), extra[sn] as u64);
                 sn += 1;
-                op = pv(op, mref(*sa.add(i)));
-                op = pv(op, mref(*sb.add(i)));
+                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                op = pv(op, mref(a));
+                op = pv(op, mref(b));
             }
             _ => {
                 let lo = *slo.add(sl) as usize;
@@ -1063,20 +1153,19 @@ unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
 // The expressions from st.e to stop, all of the block of size `size`: their
 // records into its part.
 #[inline(never)]
-unsafe fn owned_run<const TOP: bool>(
+unsafe fn owned_run<const LARGE: bool>(
     cx: &Ctx,
     st: &mut St,
     stop: u32,
     size: u32,
     buf: &mut Vec<u8>,
 ) {
-    let (ow, sk, sa, sb, snm, slo, fw) = (cx.ow, cx.k, cx.a, cx.b, cx.nm, cx.lo, cx.fw);
+    let (sk, sa, extra, slo) = (cx.k, cx.a, cx.extra, cx.lo);
     let (mut e, mut sn, mut sl) = (st.e, st.sn, st.sl);
     buf.reserve(64);
     let mut cb = buf.as_mut_ptr();
     let mut cp = cb.add(buf.len());
     let mut ce = cb.add(buf.capacity());
-    let nf = cx.name_f.as_ptr();
     while e < stop {
         let i = e as usize;
         if (ce.offset_from(cp) as usize) < 64 {
@@ -1087,22 +1176,25 @@ unsafe fn owned_run<const TOP: bool>(
             cp = cb.add(buf.len());
             ce = cb.add(buf.capacity());
         }
-        let kind = (*sk.add(i) & 15) as u32;
-        let oe = *ow.add(i);
-        let er = |c: u32| -> u64 { owned_ref::<TOP>(ow, fw, oe, size, c) };
+        let kx = *sk.add(i);
+        let kind = (kx & 15) as u32;
+        let oe = cx.proof_position::<LARGE>(e);
+        let er = |c: u32| -> u64 { owned_ref::<LARGE>(cx, oe, size, c) };
         match kind {
             1 => {
                 *cp = 10;
-                cp = pv(cp.add(1), er(*sa.add(i)));
-                cp = pv(cp, er(*sb.add(i)));
+                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                cp = pv(cp.add(1), er(a));
+                cp = pv(cp, er(b));
             }
             2..=9 => {
                 *cp = if kind < 6 { 11 } else { 12 };
                 *cp.add(1) = ((kind - 2) & 3) as u8;
-                cp = pv(cp.add(2), *nf.add(*snm.add(sn) as usize) as u64);
+                cp = pv(cp.add(2), cx.name_f[extra[sn] as usize] as u64);
                 sn += 1;
-                cp = pv(cp, er(*sa.add(i)));
-                cp = pv(cp, er(*sb.add(i)));
+                let (a, b) = read_pair(*sa.add(i), extra, &mut sn, i, kx);
+                cp = pv(cp, er(a));
+                cp = pv(cp, er(b));
             }
             _ => {
                 let lo = *slo.add(sl) as usize;
@@ -1127,31 +1219,14 @@ unsafe fn owned_run<const TOP: bool>(
 // slot is oe, to c: back to an expression of the block, or to a frontier
 // item (spec 9).
 #[inline(always)]
-unsafe fn owned_ref<const TOP: bool>(
-    ow: *const u32,
-    fw: *const u64,
-    oe: u32,
-    size: u32,
-    c: u32,
-) -> u64 {
-    if TOP {
-        // the slots of block expressions have the top bit
-        let v = *ow.add(c as usize);
-        if v & BLOCK != 0 {
-            return (v - oe) as u64;
-        }
-        let w = *fw.add(c as usize / 32);
-        let b = c % 32;
-        let before = (w >> 32) + ((w as u32) & ((1u32 << b) - 1)).count_ones() as u64;
-        return (size - 1 - (oe & !BLOCK)) as u64 + 1 + before;
-    }
-    let w = *fw.add(c as usize / 32);
+unsafe fn owned_ref<const LARGE: bool>(cx: &Ctx, oe: u32, size: u32, c: u32) -> u64 {
+    let w = *cx.fw.add(c as usize / 32);
     let b = c % 32;
     if (w >> b) & 1 != 0 {
         let before = (w >> 32) + ((w as u32) & ((1u32 << b) - 1)).count_ones() as u64;
-        (size - 1 - oe) as u64 + 1 + before
+        (size - oe) as u64 + before
     } else {
-        (*ow.add(c as usize) - oe) as u64
+        (cx.proof_position::<LARGE>(c) - oe) as u64
     }
 }
 

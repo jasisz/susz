@@ -2,7 +2,7 @@
 // writes parsed by position, any other line through the JSON parser.
 
 use super::json::{self, J};
-use super::pk::{Pk, MAX_EXPRS};
+use super::pk::{pack_pair, Pk, BOTH_EXPLICIT, MAX_EXPRS};
 use super::{cant, R};
 use std::io::Read;
 
@@ -282,7 +282,7 @@ fn app_run(
     ecap: u64,
     kp: *mut u8,
     ap: *mut u32,
-    bp: *mut u32,
+    extra: &mut *mut u32,
     mut dg: Dg,
 ) -> (usize, u64, Dg) {
     const APP0: u64 = word(b"{\"app\":{", 0, 8);
@@ -308,10 +308,13 @@ fn app_run(
         if f >= e || a >= e {
             break;
         }
+        let (tag, child) = pack_pair(e as u32, 1, f as u32, a as u32);
         unsafe {
-            kp.add(e as usize).write(1);
-            ap.add(e as usize).write(f as u32);
-            bp.add(e as usize).write(a as u32);
+            kp.add(e as usize).write(tag);
+            ap.add(e as usize).write(child);
+            // Room for a right child even when the next line overwrites it.
+            (*extra).write(a as u32);
+            *extra = (*extra).add((tag & BOTH_EXPLICIT != 0) as usize);
         }
         e += 1;
         p = q3 + 2;
@@ -336,10 +339,11 @@ pub fn col_run(pk: &mut Pk, b: &[u8], mut p: usize, lim: usize) -> (usize, u64) 
     let e0 = pk.exprs as u64;
     let mut e = e0;
     let ecap = pk.colcap.min(MAX_EXPRS as u64);
-    let (kp, ap, bp) = (pk.kp, pk.ap, pk.bp);
-    // a line takes at least 16 bytes
-    pk.cols.names.reserve((lim - p) / 16 + 1);
-    let mut np = unsafe { pk.cols.names.as_mut_ptr().add(pk.cols.names.len()) };
+    let (kp, ap) = (pk.kp, pk.ap);
+    // At most one extra word per app and two per binder. The forms
+    // accepted below take at least 16 and 32 bytes respectively.
+    pk.cols.extra.reserve((lim - p) / 16 + 2);
+    let mut np = unsafe { pk.cols.extra.as_mut_ptr().add(pk.cols.extra.len()) };
     const APP0: u64 = word(b"{\"app\":{", 0, 8);
     const FA0: u64 = word(b"{\"forall", 0, 8);
     const IE: u64 = word(b"{\"ie\":\0\0", 0, 8);
@@ -351,7 +355,7 @@ pub fn col_run(pk: &mut Pk, b: &[u8], mut p: usize, lim: usize) -> (usize, u64) 
         let w = ld8(b, p);
         let (k, x, y, q);
         if w == APP0 {
-            let (q, ne, d2) = app_run(b, p, lim, e, ecap, kp, ap, bp, dg);
+            let (q, ne, d2) = app_run(b, p, lim, e, ecap, kp, ap, &mut np, dg);
             dg = d2;
             if ne == e {
                 break;
@@ -414,14 +418,13 @@ pub fn col_run(pk: &mut Pk, b: &[u8], mut p: usize, lim: usize) -> (usize, u64) 
         if x >= e || y >= e {
             break;
         }
+        let (tag, child) = pack_pair(e as u32, (k & 15) as u8, x as u32, y as u32);
         unsafe {
-            kp.add(e as usize).write((k & 15) as u8);
-            ap.add(e as usize).write(x as u32);
-            bp.add(e as usize).write(y as u32);
-            if k & 15 >= 2 {
-                np.write(k >> 4);
-                np = np.add(1);
-            }
+            kp.add(e as usize).write(tag);
+            ap.add(e as usize).write(child);
+            np.write(k >> 4);
+            np.add(1).write(y as u32);
+            np = np.add(1 + (tag & BOTH_EXPLICIT != 0) as usize);
         }
         e += 1;
         dg.step(e);
@@ -429,8 +432,8 @@ pub fn col_run(pk: &mut Pk, b: &[u8], mut p: usize, lim: usize) -> (usize, u64) 
     }
     let cnt = e - e0;
     unsafe {
-        let l = np.offset_from(pk.cols.names.as_ptr()) as usize;
-        pk.cols.names.set_len(l);
+        let l = np.offset_from(pk.cols.extra.as_ptr()) as usize;
+        pk.cols.extra.set_len(l);
     }
     if nfloat && maxn > 0 {
         pk.nr.note(maxn - 1);
