@@ -308,16 +308,80 @@ pub fn pack_pair(e: u32, kind: u8, left: u32, right: u32) -> (u8, u32) {
     (k, if swap { right } else { left })
 }
 
+// A leaf always has at least a one-byte tag. Reserve zero for records
+// longer than a u32 can hold. Only these need an entry outside column a.
+// Parallel ranges use global expression ids and merge in expression order.
+#[derive(Default)]
+pub struct LongLeaves(Vec<(u32, usize)>);
+
+impl LongLeaves {
+    #[inline]
+    fn encode(&mut self, e: u32, len: usize) -> u32 {
+        debug_assert_ne!(len, 0);
+        match u32::try_from(len) {
+            Ok(n) => n,
+            Err(_) => {
+                self.0.push((e, len));
+                0
+            }
+        }
+    }
+
+    pub fn append(&mut self, other: Self) {
+        self.0.extend(other.0);
+    }
+
+    #[inline(always)]
+    pub fn len_at(&self, e: usize, code: u32) -> usize {
+        if code != 0 {
+            code as usize
+        } else {
+            self.lookup(e as u32)
+        }
+    }
+
+    #[cold]
+    fn lookup(&self, e: u32) -> usize {
+        let i = self.0.binary_search_by_key(&e, |&(id, _)| id).unwrap();
+        self.0[i].1
+    }
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn leaf_lengths_across_ranges() {
+    let max = u32::MAX as usize;
+    let mut first = LongLeaves::default();
+    let mut second = LongLeaves::default();
+    assert_eq!(first.encode(2, max), u32::MAX);
+    assert_eq!(first.encode(4, max + 1), 0);
+    assert_eq!(second.encode(7, max + 9), 0);
+    assert_eq!(second.encode(10, 1), 1);
+    first.append(second);
+    let codes = [(2, u32::MAX), (4, 0), (7, 0), (10, 1)];
+    let mut pos = 0;
+    for (id, code) in codes {
+        pos += first.len_at(id, code);
+    }
+    assert_eq!(pos, 3 * max + 11);
+    for (id, code) in codes.into_iter().rev() {
+        pos -= first.len_at(id, code);
+    }
+    assert_eq!(pos, 0);
+    assert_eq!(first.len_at(4, 0), max + 1);
+    assert_eq!(first.len_at(7, 0), max + 9);
+}
+
 // k and a are indexed by expression id. In expression order, extra holds
 // a binder's name (if any), then the right child (if BOTH_EXPLICIT). Kind 0 is a
-// leaf: its record with absolute ids is in x at the next offset in loffs.
+// leaf: its record with absolute ids is next in x, its byte length in a.
 #[derive(Default)]
 pub struct Cols {
     pub k: Vec<u8>,
     pub a: Vec<u32>,
     pub extra: Vec<u32>,
     pub x: Vec<u8>,
-    pub loffs: Vec<u64>,
+    pub long_leaves: LongLeaves,
 }
 
 impl Cols {
@@ -327,7 +391,6 @@ impl Cols {
         give_back(self.a);
         give_back(self.extra);
         give_back(self.x);
-        give_back(self.loffs);
     }
 }
 
@@ -591,11 +654,11 @@ impl Pk {
     }
     fn new_leaf(&mut self, ie: u64) -> R<()> {
         let e = self.begin(ie)?;
+        let len = self.cols.long_leaves.encode(e, self.xbuf.len());
         unsafe {
             self.kp.add(e as usize).write(0);
-            self.ap.add(e as usize).write(0);
+            self.ap.add(e as usize).write(len);
         }
-        self.cols.loffs.push(self.cols.x.len() as u64);
         self.cols.x.extend_from_slice(&self.xbuf);
         Ok(())
     }

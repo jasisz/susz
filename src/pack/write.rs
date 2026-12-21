@@ -7,7 +7,9 @@
 // full-width exception for long proofs. A child of a proof is in MAIN iff
 // it is in the frontier. The workers need no numbers from earlier writes.
 
-use super::pk::{rv, wv, Pk, Wide, BOTH_EXPLICIT, FAR, FLAG, LONG, MAIN, NONE, PREV_LEFT, SEG};
+use super::pk::{
+    rv, wv, LongLeaves, Pk, Wide, BOTH_EXPLICIT, FAR, FLAG, LONG, MAIN, NONE, PREV_LEFT, SEG,
+};
 use super::{cant, inv, Stats, R};
 use crate::format;
 use std::collections::HashMap;
@@ -119,7 +121,7 @@ struct Seg {
     level_id: usize,
     di: u32,
     sn: usize,
-    sl: usize,
+    sl: usize, // byte offset in x
     m0: u32,
 }
 
@@ -229,7 +231,7 @@ struct Ctx<'a> {
     ow: *const u16,
     k: *const u8,
     a: *const u32,
-    lo: *const u64,
+    long_leaves: &'a LongLeaves,
     // per 32 expressions: frontier items before them (high half), and which
     // of them are frontier items (low half)
     fw: *const u64,
@@ -367,7 +369,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
                     extra: &cols.extra,
                     fw: fw.as_mut_ptr(),
                     ni: cols.extra.len(),
-                    li: cols.loffs.len(),
+                    li: cols.x.len(),
                     m: 0,
                 };
                 let mut e = n;
@@ -382,7 +384,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
                         while e > lo {
                             let code = *wk.ow.add(e - 1) & !FLAG;
                             e = if code == MAIN || code == NONE {
-                                walk_main(&mut wk, e, lo, &cols.x, &cols.loffs)
+                                walk_main(&mut wk, e, lo, &cols.x, &cols.long_leaves)
                             } else {
                                 let v = if code >= FAR {
                                     wk.wide.get(e - 1, code - FAR)
@@ -397,7 +399,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
                                     size[v as usize],
                                     code,
                                     &cols.x,
-                                    &cols.loffs,
+                                    &cols.long_leaves,
                                     &mut name_f,
                                     &mut level_f,
                                 );
@@ -493,7 +495,7 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
             ow: pk.owner.as_ptr(),
             k: cols.k.as_ptr(),
             a: cols.a.as_ptr(),
-            lo: cols.loffs.as_ptr(),
+            long_leaves: &cols.long_leaves,
             fw: fw.as_ptr(),
             x: &cols.x,
             s,
@@ -883,7 +885,7 @@ unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
 struct St {
     e: u32,
     sn: usize,
-    sl: usize,
+    sl: usize, // byte offset in x
     mains: u32,
     // the next owned run, the block written last, the segment's first declaration
     r: usize,
@@ -942,7 +944,7 @@ struct Wk<'a> {
     av: *const u32,
     extra: &'a [u32],
     fw: *mut u64,
-    // the extra words and leaves before the expression reached
+    // the extra words and leaf bytes before the expression reached
     ni: usize,
     li: usize,
     // expressions in MAIN
@@ -965,6 +967,8 @@ unsafe fn prefetch(p: *const u16) {
 
 // The explicit child is the one likely to be far away. The predecessor
 // shares a cache line with the current expression most of the time.
+// At a leaf the word is a length, not an id. This non-faulting hint uses
+// wrapping arithmetic and never dereferences the resulting pointer.
 #[inline(always)]
 unsafe fn prefetch_child(ow: *const u16, av: *const u32, i: usize) {
     if i >= PD {
@@ -1026,7 +1030,13 @@ fn predecessor_on_either_side_and_full_width_ids() {
 // slot takes the MAIN expressions after it. Returns how many expressions are
 // left.
 #[inline(never)]
-unsafe fn walk_main(wk: &mut Wk, mut e: usize, lo: usize, xs: &[u8], loffs: &[u64]) -> usize {
+unsafe fn walk_main(
+    wk: &mut Wk,
+    mut e: usize,
+    lo: usize,
+    xs: &[u8],
+    long_leaves: &LongLeaves,
+) -> usize {
     let (ow, kv, av, extra, fw) = (wk.ow, wk.kv, wk.av, wk.extra, wk.fw);
     let (mut ni, mut li, mut m) = (wk.ni, wk.li, wk.m);
     while e > lo {
@@ -1053,10 +1063,10 @@ unsafe fn walk_main(wk: &mut Wk, mut e: usize, lo: usize, xs: &[u8], loffs: &[u6
             let p2 = ow.add(other as usize);
             *p2 &= FLAG;
         } else {
-            li -= 1;
+            li -= long_leaves.len_at(i, *av.add(i));
             xchildren(
                 xs,
-                *loffs.get_unchecked(li) as usize,
+                li,
                 |c| {
                     let p = ow.add(c as usize);
                     *p &= FLAG;
@@ -1087,7 +1097,7 @@ unsafe fn walk_owned(
     mut c: u32,
     code: u16,
     xs: &[u8],
-    loffs: &[u64],
+    long_leaves: &LongLeaves,
     name_f: &mut [u32],
     level_f: &mut [u32],
 ) -> (usize, u32) {
@@ -1128,10 +1138,10 @@ unsafe fn walk_owned(
                 name_f[extra[ni] as usize] = USED;
             }
         } else {
-            li -= 1;
+            li -= long_leaves.len_at(i, *av.add(i));
             xchildren(
                 xs,
-                *loffs.get_unchecked(li) as usize,
+                li,
                 |c| mark(wide, c),
                 |x| name_f[x as usize] = USED,
                 |l| level_f[l as usize] = USED,
@@ -1148,7 +1158,7 @@ unsafe fn walk_owned(
 // 24 bytes each reserved).
 #[inline(never)]
 unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
-    let (sk, sa, extra, slo) = (cx.k, cx.a, cx.extra, cx.lo);
+    let (sk, sa, extra) = (cx.k, cx.a, cx.extra);
     let (mut e, mut sn, mut sl) = (st.e, st.sn, st.sl);
     let mut ob = out.as_mut_ptr();
     let mut op = ob.add(out.len());
@@ -1175,8 +1185,8 @@ unsafe fn main_run(cx: &Ctx, st: &mut St, cend: u32, out: &mut Vec<u8>) {
                 op = pv(op, mref(b));
             }
             _ => {
-                let lo = *slo.add(sl) as usize;
-                sl += 1;
+                let lo = sl;
+                sl += cx.long_leaves.len_at(i, *sa.add(i));
                 out.set_len(op.offset_from(ob) as usize);
                 main_other(cx.x, lo, out, mref);
                 out.reserve(32768 * 24);
@@ -1209,7 +1219,7 @@ unsafe fn owned_run<const LARGE: bool>(
     size: u32,
     buf: &mut Vec<u8>,
 ) {
-    let (sk, sa, extra, slo) = (cx.k, cx.a, cx.extra, cx.lo);
+    let (sk, sa, extra) = (cx.k, cx.a, cx.extra);
     let (mut e, mut sn, mut sl) = (st.e, st.sn, st.sl);
     buf.reserve(64);
     let mut cb = buf.as_mut_ptr();
@@ -1246,8 +1256,8 @@ unsafe fn owned_run<const LARGE: bool>(
                 cp = pv(cp, er(b));
             }
             _ => {
-                let lo = *slo.add(sl) as usize;
-                sl += 1;
+                let lo = sl;
+                sl += cx.long_leaves.len_at(i, *sa.add(i));
                 buf.set_len(cp.offset_from(cb) as usize);
                 owned_other(cx.x, lo, buf, &er, cx.name_f, cx.level_f);
                 buf.reserve(64);

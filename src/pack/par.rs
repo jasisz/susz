@@ -211,17 +211,17 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
         .extra
         .reserve_exact(ws.iter().map(|w| w.cols.extra.len()).sum());
     pk.cols.x = Vec::with_capacity(ws.iter().map(|w| w.cols.x.len()).sum());
-    pk.cols.loffs = Vec::with_capacity(ws.iter().map(|w| w.cols.loffs.len()).sum());
     let mut decls = 0u32;
     for w in ws.iter_mut() {
         stream.extend_from_slice(&w.stream);
         super::give_back(std::mem::take(&mut w.stream));
         dmeta.extend_from_slice(&w.dmeta);
-        let c = std::mem::take(&mut w.cols);
-        let base = pk.cols.x.len() as u64;
+        let mut c = std::mem::take(&mut w.cols);
         pk.cols.extra.extend_from_slice(&c.extra);
         pk.cols.x.extend_from_slice(&c.x);
-        pk.cols.loffs.extend(c.loffs.iter().map(|o| o + base));
+        pk.cols
+            .long_leaves
+            .append(std::mem::take(&mut c.long_leaves));
         c.give_back();
         decls += w.decls;
     }

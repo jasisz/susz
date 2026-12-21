@@ -534,6 +534,52 @@ mod tests {
     }
 
     #[test]
+    fn leaf_bytes_across_writer_segments() {
+        // probe : P → P := fun x => x. The shared domain and the proof's
+        // bound variable are on either side of a segment boundary.
+        let build = |threads| {
+            let mut p = Packer::new();
+            p.meta(META).unwrap();
+            p.name_str(1, 0, "P").unwrap();
+            p.name_str(2, 0, "probe").unwrap();
+            let end = super::super::pk::SEG;
+            for i in 0..end - 1 {
+                p.sort(i, 0).unwrap();
+            }
+            p.decl(&Decl::Axiom {
+                head: Head {
+                    name: 1,
+                    level_params: vec![],
+                    ty: 0,
+                },
+                is_unsafe: false,
+            })
+            .unwrap();
+            p.constant(end - 1, 1, &[]).unwrap();
+            p.bvar(end, 0).unwrap();
+            p.pi(end + 1, Binder::Default, 0, end - 1, end - 1).unwrap();
+            p.lam(end + 2, Binder::Default, 0, end - 1, end).unwrap();
+            p.decl(&Decl::Thm {
+                head: Head {
+                    name: 2,
+                    level_params: vec![],
+                    ty: end + 1,
+                },
+                value: end + 2,
+                all: vec![2],
+            })
+            .unwrap();
+            let (bytes, stats) = p.to_vec(&Options { threads }).unwrap();
+            assert_eq!(stats.blocks, 1);
+            assert_eq!(stats.main_exprs, end + 1);
+            bytes
+        };
+        let bytes = build(1);
+        assert!(bytes == build(4));
+        assert!(matches!(crate::verify(&bytes), crate::Outcome::Accepted(_)));
+    }
+
+    #[test]
     fn records_are_checked() {
         let mut p = Packer::new();
         assert!(p.name_str(1, 0, "A").is_err());
