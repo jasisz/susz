@@ -552,4 +552,59 @@ mod tests {
         }
         p.to_vec(&Options::default()).unwrap();
     }
+
+    #[test]
+    fn interleaved_proofs_across_segments() {
+        // Two proofs of P → P. Their bound variables start in the first
+        // segment. The rest of the first proof surrounds the second one.
+        let cut = super::super::pk::SEG;
+        let mut p = Packer::new();
+        p.meta(META).unwrap();
+        for (i, name) in ["P", "first", "second"].into_iter().enumerate() {
+            p.name_str(i as u64 + 1, 0, name).unwrap();
+        }
+        let head = |name, ty| Head {
+            name,
+            level_params: vec![],
+            ty,
+        };
+        p.sort(0, 0).unwrap();
+        p.decl(&Decl::Axiom {
+            head: head(1, 0),
+            is_unsafe: false,
+        })
+        .unwrap();
+        p.constant(1, 1, &[]).unwrap();
+        p.pi(2, Binder::Default, 0, 1, 1).unwrap();
+        for i in 3..cut - 2 {
+            p.sort(i, 0).unwrap();
+        }
+        p.bvar(cut - 2, 0).unwrap();
+        p.bvar(cut - 1, 0).unwrap();
+        p.lam(cut, Binder::Default, 0, 1, cut - 2).unwrap();
+        p.lam(cut + 1, Binder::Default, 0, 1, cut - 1).unwrap();
+        p.app(cut + 2, cut, cut - 2).unwrap();
+        p.lam(cut + 3, Binder::Default, 0, 1, cut + 2).unwrap();
+        for (name, value) in [(2, cut + 3), (3, cut + 1)] {
+            p.decl(&Decl::Thm {
+                head: head(name, 2),
+                value,
+                all: vec![name],
+            })
+            .unwrap();
+        }
+        let (bytes, stats) = p.to_vec(&Options { threads: 2 }).unwrap();
+        assert_eq!(stats.blocks, 2);
+        assert!(matches!(crate::verify(&bytes), crate::Outcome::Accepted(_)));
+        let f = crate::read::File::open(&bytes).unwrap();
+        crate::index::verify_index(&f).unwrap();
+        let proofs = f.body(f.section(crate::format::SEC_PROOFS).unwrap());
+        assert_eq!(
+            proofs,
+            &[
+                7, 0, 11, 0, 0, 2, 1, 10, 1, 2, 11, 0, 0, 4, 1, // fun x => (fun y => y) x
+                7, 0, 11, 0, 0, 2, 1, // fun x => x
+            ]
+        );
+    }
 }

@@ -132,23 +132,95 @@ struct Dec {
     di: u32,
 }
 
+// There are at most SEG pieces in a segment, but a single literal can
+// put the next byte past 4 GiB. Use u32 for links and usize for offsets.
+struct Piece {
+    owner: u32,
+    next: u32,
+    start: usize,
+}
+
+// The next piece in the arena ends this one. The link to the next
+// piece of the same block can skip any number of other blocks.
+fn piece_range(pieces: &[Piece], i: usize, arena_len: usize) -> std::ops::Range<usize> {
+    pieces[i].start..pieces.get(i + 1).map_or(arena_len, |p| p.start)
+}
+
 #[derive(Default)]
 struct SegOut {
     main: Vec<u8>,
     decls: Vec<Dec>,
-    // the records of the blocks' expressions in this segment, in pieces of
-    // one block: (block, start, end) in arena
+    // the records of the blocks' expressions in this segment, in arena order
     arena: Vec<u8>,
-    pieces: Vec<(u32, u32, u32)>,
-    // per block from the segment's first declaration on: its first piece and
-    // last piece; per piece the block's next one
+    pieces: Vec<Piece>,
+    // first and last piece per block from the segment's first declaration on
     head: Vec<u32>,
     tail: Vec<u32>,
-    next: Vec<u32>,
     // a block whose declaration came before the segment (never so)
     bad: bool,
     // where it ended, to check against where the next one starts
     end: (usize, u32, usize, usize, u32, usize, usize, u32),
+}
+
+impl SegOut {
+    fn start_piece(&mut self, base: u32, owner: u32, start: usize) {
+        let rel = (owner - base) as usize;
+        if rel >= self.head.len() {
+            self.head.resize(rel + 1, u32::MAX);
+            self.tail.resize(rel + 1, u32::MAX);
+        }
+        let ix = self.pieces.len() as u32;
+        self.pieces.push(Piece {
+            owner,
+            next: u32::MAX,
+            start,
+        });
+        match self.tail[rel] {
+            u32::MAX => self.head[rel] = ix,
+            t => self.pieces[t as usize].next = ix,
+        }
+        self.tail[rel] = ix;
+    }
+
+    fn block_parts(&self, rel: usize) -> impl Iterator<Item = &[u8]> + Clone {
+        let mut q = self.head.get(rel).copied().unwrap_or(u32::MAX);
+        std::iter::from_fn(move || {
+            if q == u32::MAX {
+                return None;
+            }
+            let i = q as usize;
+            q = self.pieces[i].next;
+            Some(&self.arena[piece_range(&self.pieces, i, self.arena.len())])
+        })
+    }
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn piece_offsets_cross_four_gib() {
+    // Exercise the metadata without allocating the literal.
+    let mut so = SegOut::default();
+    let edge = 1usize << 32;
+    so.start_piece(7, 7, 0);
+    so.start_piece(7, 8, edge - 1);
+    so.start_piece(7, 7, edge + 1);
+    let end = edge + 5;
+    assert_eq!(piece_range(&so.pieces, 0, end), 0..edge - 1);
+    assert_eq!(piece_range(&so.pieces, 1, end), edge - 1..edge + 1);
+    assert_eq!(piece_range(&so.pieces, 2, end), edge + 1..end);
+}
+
+#[test]
+fn interleaved_pieces_follow_their_owner() {
+    let mut so = SegOut::default();
+    for (owner, part) in [(9, "ab"), (7, "c"), (9, "d"), (7, "ef")] {
+        so.start_piece(7, owner, so.arena.len());
+        so.arena.extend_from_slice(part.as_bytes());
+    }
+    assert!(so.block_parts(0).eq([&b"c"[..], &b"ef"[..]]));
+    assert!(so.block_parts(1).next().is_none());
+    assert!(so.block_parts(2).eq([&b"ab"[..], &b"d"[..]]));
+    assert!(so.block_parts(3).next().is_none());
 }
 
 // What the workers read: the columns, the owner slots as the walk back left
@@ -488,36 +560,28 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
                     pos = d.hole;
                     let before = carry.remove(&d.di).unwrap_or_default();
                     let rel = (d.di - base) as usize;
-                    let first = so.head.get(rel).copied().unwrap_or(u32::MAX);
-                    let mut blen = before.len() as u64;
-                    let mut q = first;
-                    while q != u32::MAX {
-                        let (_, a, b) = pieces[q as usize];
-                        blen += (b - a) as u64;
-                        q = so.next[q as usize];
-                    }
+                    let parts = so.block_parts(rel);
+                    let blen =
+                        before.len() as u64 + parts.clone().map(|p| p.len() as u64).sum::<u64>();
                     let mut v = Vec::with_capacity(10);
                     wv(&mut v, blen);
                     sink.put(&v)?;
                     ix_blen.push(blen);
                     proofs.extend_from_slice(&before);
-                    let mut q = first;
-                    while q != u32::MAX {
-                        let (_, a, b) = pieces[q as usize];
-                        proofs.extend_from_slice(&arena[a as usize..b as usize]);
-                        q = so.next[q as usize];
+                    for bytes in parts {
+                        proofs.extend_from_slice(bytes);
                     }
                     lazy += 1;
                 }
             }
             sink.put(&main[pos..])?;
             // the blocks whose declarations come later
-            for &(o, a, b) in pieces {
-                if o >= so.end.4 {
+            for (i, piece) in pieces.iter().enumerate() {
+                if piece.owner >= so.end.4 {
                     carry
-                        .entry(o)
+                        .entry(piece.owner)
                         .or_default()
-                        .extend_from_slice(&arena[a as usize..b as usize]);
+                        .extend_from_slice(&arena[piece_range(pieces, i, arena.len())]);
                 }
             }
             ctx.pool.lock().unwrap().push(so);
@@ -688,7 +752,6 @@ unsafe fn write_seg(cx: &Ctx, j: usize) -> SegOut {
     so.pieces.clear();
     so.head.clear();
     so.tail.clear();
-    so.next.clear();
     let mut st = St {
         e: sg.e0,
         sn: sg.sn,
@@ -846,20 +909,7 @@ unsafe fn exprs(cx: &Ctx, st: &mut St, end: u32, so: &mut SegOut) {
                     st.e = stop;
                     continue;
                 }
-                let rel = (o - st.base) as usize;
-                if rel >= so.head.len() {
-                    so.head.resize(rel + 1, u32::MAX);
-                    so.tail.resize(rel + 1, u32::MAX);
-                }
-                let ix = so.pieces.len() as u32;
-                let at = so.arena.len() as u32;
-                so.pieces.push((o, at, at));
-                so.next.push(u32::MAX);
-                match so.tail[rel] {
-                    u32::MAX => so.head[rel] = ix,
-                    t => so.next[t as usize] = ix,
-                }
-                so.tail[rel] = ix;
+                so.start_piece(st.base, o, so.arena.len());
                 st.last = o;
             }
             if cx.size[o as usize] > LONG as u32 {
@@ -867,7 +917,6 @@ unsafe fn exprs(cx: &Ctx, st: &mut St, end: u32, so: &mut SegOut) {
             } else {
                 owned_run::<false>(cx, st, stop, cx.size[o as usize], &mut so.arena);
             }
-            so.pieces.last_mut().unwrap().2 = so.arena.len() as u32;
         } else {
             let stop = if st.r < runs.len() {
                 runs[st.r].start.min(end)
