@@ -15,7 +15,7 @@ pub struct Canon {
     slots: Vec<u32>,
     mask: usize,
     hash: Vec<u32>,
-    // A reader omits id from the hash table when pre[id] == id - 1.
+    // Adjacent mode omits id from the hash table when pre[id] == id - 1.
     // After the anonymous sentinel, hash holds only the hashes of
     // indexed names, in canonical id order, for resizing.
     adjacent: bool,
@@ -97,11 +97,14 @@ impl Canon {
         Self::allocated(slots, n + 1, n + 1, false)
     }
 
-    // Only the reader opts in. Roughly half of Mathlib's canonical
-    // names immediately follow their prefix, so start with half as
-    // many hash entries. The counts in the file are just hints.
+    // The counts in a Susz file are just hints.
     pub(crate) fn reader(n: usize) -> Canon {
-        let n = n.clamp(1, 1 << 22);
+        Self::adjacent(n.clamp(1, 1 << 22))
+    }
+
+    // Roughly half of Mathlib's canonical names immediately follow
+    // their prefix, so start with half as many hash entries.
+    pub(crate) fn adjacent(n: usize) -> Canon {
         let slots = n.next_power_of_two().max(1 << 16);
         Self::allocated(slots, n, n / 2 + 1, true)
     }

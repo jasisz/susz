@@ -459,3 +459,34 @@ fn fast_and_slow_paths_agree() {
     let _ = std::fs::remove_file(&pa);
     let _ = std::fs::remove_file(&pb);
 }
+
+#[test]
+fn aliases_across_parallel_ranges() {
+    // The second occurrence of P.7 refers to a different record for P.
+    let input = r#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"in":2,"num":{"i":7,"pre":1}}
+{"ie":0,"sort":0}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":2,"type":0}}
+{"in":3,"str":{"pre":0,"str":"P"}}
+{"in":4,"num":{"i":7,"pre":3}}
+{"in":5,"str":{"pre":3,"str":"7"}}
+{"axiom":{"isUnsafe":false,"levelParams":[],"name":5,"type":0}}
+"#;
+    let path = tmp("parallel-aliases.ndjson");
+    std::fs::write(&path, input).unwrap();
+    let (single, _) = pack_to_vec(&path, &opts(1)).unwrap();
+    let (parallel, stats) = pack_to_vec(&path, &opts(4)).unwrap();
+    assert!(stats.parallel);
+    assert_eq!(parallel, single);
+    susz::index::verify_index(&susz::read::File::open(&parallel).unwrap()).unwrap();
+
+    let duplicate = input.replace(r#""name":5"#, r#""name":4"#);
+    std::fs::write(&path, duplicate).unwrap();
+    for n in [1, 4] {
+        let err = pack_to_vec(&path, &opts(n)).unwrap_err();
+        assert_eq!(err.fault, Fault::Invalid);
+        assert!(err.msg.contains("declared twice"), "{err}");
+    }
+    let _ = std::fs::remove_file(path);
+}

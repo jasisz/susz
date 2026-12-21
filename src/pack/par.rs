@@ -308,7 +308,10 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
 // whose records the merge has checked).
 pub fn make_canon(s: &[u8], names: u32) -> (crate::canon::Canon, Vec<u32>) {
     let mut canon: Vec<u32> = Vec::with_capacity(names as usize);
-    let mut cn = crate::canon::Canon::with_capacity(names as usize);
+    // Name records are now in file order. As in the reader, a name
+    // immediately following its canonical prefix needs no hash entry.
+    // The merge has counted the records, so reserve for all of them.
+    let mut cn = crate::canon::Canon::adjacent(names as usize);
     canon.push(0);
     let mut p = 0usize;
     while p < s.len() {
@@ -356,4 +359,26 @@ pub fn make_canon(s: &[u8], names: u32) -> (crate::canon::Canon, Vec<u32>) {
         }
     }
     (cn, canon)
+}
+
+#[test]
+fn merged_names_follow_canonical_prefixes() {
+    // An alias for P can name either child of P. A numeric component
+    // and a string of the same spelling must remain distinct.
+    let stream = [
+        1, 0, 1, b'P', // 1
+        2, 1, 7, // 2, next to its prefix
+        1, 0, 1, b'P', // 3 = 1
+        2, 3, 7, // 4 = 2
+        1, 3, 1, b'7', // 5
+        1, 1, 1, b'7', // 6 = 5
+        1, 5, 1, b'x', // 7, next to its canonical prefix
+        1, 6, 1, b'x', // 8 = 7
+        1, 4, 1, b'x', // 9, different prefix
+    ];
+    let (cn, canon) = make_canon(&stream, 10);
+    assert_eq!(canon, [0, 1, 2, 1, 2, 3, 3, 4, 4, 5]);
+    assert_eq!(cn.count(), 6);
+    assert_eq!(cn.pre[4], 3);
+    assert_eq!(cn.pre[5], 2);
 }
