@@ -90,7 +90,7 @@ pub enum Class {
     /// (kind 7 or 8) without FLAGS, a kind-5 declaration with FLAGS, FLAGS
     /// without a flagged one; a kind-8 declaration without NOREFL, a kind-5
     /// or kind-7 one with NOREFL, NOREFL without a kind-8 one. Also a
-    /// non-empty FLAGS, NOREFL or BYTEARRAY section.
+    /// non-empty FLAGS, NOREFL, BYTEARRAY or NONDEP section.
     FlagsSection,
     /// Bytes left over at the end of a Kompot section.
     Leftover,
@@ -518,7 +518,10 @@ impl<'a> File<'a> {
         for (i, s) in sections.iter().enumerate() {
             if matches!(
                 s.id,
-                format::SEC_FLAGS | format::SEC_NOREFL | format::SEC_BYTE_ARRAY
+                format::SEC_FLAGS
+                    | format::SEC_NOREFL
+                    | format::SEC_BYTE_ARRAY
+                    | format::SEC_NONDEP
             ) && s.length != 0
             {
                 return Err(Failure::new(
@@ -594,6 +597,7 @@ impl<'a> File<'a> {
                 self.counts,
                 s.length,
                 self.section(format::SEC_BYTE_ARRAY).is_some(),
+                self.section(format::SEC_NONDEP).is_some(),
             ),
         }
     }
@@ -686,7 +690,8 @@ pub enum Expr<'a> {
     App(Ref, Ref),
     Lam(Binder, u32, Ref, Ref),
     Pi(Binder, u32, Ref, Ref),
-    Let(u32, Ref, Ref, Ref),
+    /// Name, type, value, body and the exported nondep bit.
+    Let(u32, Ref, Ref, Ref, bool),
     /// Minimal little-endian bytes.
     Nat(&'a [u8]),
     Str(&'a str),
@@ -903,10 +908,11 @@ pub struct State {
     pub blocks: Vec<BlockRef>,
     proofs_used: u64,
     byte_arrays: bool,
+    nondep: bool,
 }
 
 impl State {
-    fn new(counts: [u32; 4], main_len: u64, byte_arrays: bool) -> State {
+    fn new(counts: [u32; 4], main_len: u64, byte_arrays: bool, nondep: bool) -> State {
         // counts are hints: never reserve more than the bytes can hold
         let cap = |c: u32, per: u64| (c as u64).min(main_len / per) as usize;
         let mut name_canon = Vec::with_capacity(cap(counts[0], 3));
@@ -924,7 +930,16 @@ impl State {
             blocks: Vec::new(),
             proofs_used: 0,
             byte_arrays,
+            nondep,
         }
+    }
+    #[inline]
+    fn let_nondep(&self, tag: u8) -> Result<bool, E> {
+        let nondep = tag == format::T_LET_NONDEP;
+        if nondep && !self.nondep {
+            return Err((Class::Tag, "letE.nondep without NONDEP".into()));
+        }
+        Ok(nondep)
     }
     fn byte_array<'a>(&self, c: &mut Cur<'a>) -> Result<Expr<'a>, E> {
         if !self.byte_arrays {
@@ -1390,7 +1405,7 @@ impl<'a> Main<'a> {
         Ok((id, level))
     }
 
-    /// An expression record after its tag (7 to 16 or 20).
+    /// An expression record after its tag (7 to 16, 20 or 21).
     #[inline(always)]
     fn expr_rec(&mut self, tag: u8, c: &mut Cur<'a>) -> Result<(u32, Expr<'a>), E> {
         let expr = match tag {
@@ -1420,12 +1435,13 @@ impl<'a> Main<'a> {
                     Expr::Pi(bi, n, t, b)
                 }
             }
-            13 => {
+            format::T_LET | format::T_LET_NONDEP => {
+                let nondep = self.st.let_nondep(tag)?;
                 let n = self.name_id(c.v()?)?;
                 let t = Ref::Main(self.back(c.v()?)?);
                 let v = Ref::Main(self.back(c.v()?)?);
                 let b = Ref::Main(self.back(c.v()?)?);
-                Expr::Let(n, t, v, b)
+                Expr::Let(n, t, v, b, nondep)
             }
             14 => Expr::Nat(c.nat()?),
             15 => Expr::Str(c.string()?),
@@ -1506,7 +1522,7 @@ impl<'a> Main<'a> {
                 let (id, level) = self.level_rec(tag, c)?;
                 Ok(Event::Level { id, level })
             }
-            7..=16 | format::T_BYTE_ARRAY => {
+            7..=16 | format::T_BYTE_ARRAY | format::T_LET_NONDEP => {
                 let (id, expr) = self.expr_rec(tag, c)?;
                 Ok(Event::Expr { id, expr })
             }
@@ -1889,11 +1905,11 @@ pub fn main_expr_at(bytes: &[u8], off: u64, id: u32) -> Expr<'_> {
                 Expr::Pi(bi, n, t, b)
             }
         }
-        13 => {
+        format::T_LET | format::T_LET_NONDEP => {
             let n = v(c) as u32;
             let t = back(v(c));
             let x = back(v(c));
-            Expr::Let(n, t, x, back(v(c)))
+            Expr::Let(n, t, x, back(v(c)), tag == format::T_LET_NONDEP)
         }
         14 => Expr::Nat(c.nat().expect(OK)),
         15 => Expr::Str(c.string().expect(OK)),
@@ -2063,11 +2079,12 @@ impl<'a> Block<'a> {
                     Expr::Pi(bi, n, t, b)
                 }
             }
-            13 => {
+            format::T_LET | format::T_LET_NONDEP => {
+                let nondep = self.st.let_nondep(tag)?;
                 let n = self.fname(c.v()?)?;
                 let t = self.eref(c.v()?, k)?;
                 let v = self.eref(c.v()?, k)?;
-                Expr::Let(n, t, v, self.eref(c.v()?, k)?)
+                Expr::Let(n, t, v, self.eref(c.v()?, k)?, nondep)
             }
             14 => Expr::Nat(c.nat()?),
             15 => Expr::Str(c.string()?),
@@ -2150,6 +2167,11 @@ pub trait Visit<'a> {
     fn supports_byte_arrays(&self) -> bool {
         false
     }
+    /// Opt in when the visitor handles nondep lets in MAIN and proofs.
+    /// Otherwise decode declines NONDEP before the first callback.
+    fn supports_nondep(&self) -> bool {
+        false
+    }
     /// A name record (`id` from 1; 0 is the anonymous name).
     fn name(&mut self, id: u32, prefix: u32, part: Component<'a>) -> Result<(), Self::Error> {
         let _ = (id, prefix, part);
@@ -2226,8 +2248,8 @@ impl Failure {
 /// visitor in file order, and each proof block the visitor opens is decoded
 /// at its theorem's record, before the declaration itself.
 ///
-/// A visitor without [`Visit::supports_byte_arrays`] declines BYTEARRAY
-/// at the directory. For supported files, failure order follows [`verify`]
+/// A visitor without [`Visit::supports_byte_arrays`] declines BYTEARRAY.
+/// Likewise NONDEP requires [`Visit::supports_nondep`] at the directory. For supported files, failure order follows [`verify`]
 /// (spec section 8). A structural error in MAIN, the trailer counts or the
 /// PROOFS fill comes
 /// before any error inside a block. So after an error inside a block the
@@ -2243,6 +2265,7 @@ impl Failure {
 /// impl<'a> Visit<'a> for Count {
 ///     type Error = ();
 ///     fn supports_byte_arrays(&self) -> bool { true }
+///     fn supports_nondep(&self) -> bool { true }
 ///     fn expr(&mut self, _id: u32, _e: &Expr<'a>) -> Result<(), ()> {
 ///         self.0 += 1;
 ///         Ok(())
@@ -2265,17 +2288,14 @@ impl Failure {
 /// # }
 /// ```
 pub fn decode<'a, V: Visit<'a>>(file: &File<'a>, v: &mut V) -> Result<Decoded, Stop<V::Error>> {
-    if let Some(i) = file
-        .sections
-        .iter()
-        .position(|s| s.id == format::SEC_BYTE_ARRAY)
-    {
-        if !v.supports_byte_arrays() {
-            return Err(Stop::File(needs_section(
-                file.trailer,
-                i,
-                format::SEC_BYTE_ARRAY,
-            )));
+    for (i, section) in file.sections.iter().enumerate() {
+        let supported = match section.id {
+            format::SEC_BYTE_ARRAY => v.supports_byte_arrays(),
+            format::SEC_NONDEP => v.supports_nondep(),
+            _ => true,
+        };
+        if !supported {
+            return Err(Stop::File(needs_section(file.trailer, i, section.id)));
         }
     }
     file.main().run(v)
@@ -2329,7 +2349,7 @@ impl<'a> Main<'a> {
     ) -> Result<Result<(), Stop<V::Error>>, E> {
         let tag = c.byte()?;
         let r = match tag {
-            7..=16 | format::T_BYTE_ARRAY => {
+            7..=16 | format::T_BYTE_ARRAY | format::T_LET_NONDEP => {
                 let (id, expr) = self.expr_rec(tag, c)?;
                 if !live {
                     return Ok(Ok(()));
@@ -2687,11 +2707,12 @@ impl<'a> Block<'a> {
                     Expr::Pi(bi, n, t, body)
                 }
             }
-            13 => {
+            tag @ (format::T_LET | format::T_LET_NONDEP) => {
+                let nondep = self.st.let_nondep(tag).ok()?;
                 let n = *self.fnames.get(usize::try_from(fw(win, &mut o)?).ok()?)?;
                 let t = self.fref(fw(win, &mut o)?, k)?;
                 let v = self.fref(fw(win, &mut o)?, k)?;
-                Expr::Let(n, t, v, self.fref(fw(win, &mut o)?, k)?)
+                Expr::Let(n, t, v, self.fref(fw(win, &mut o)?, k)?, nondep)
             }
             7 => Expr::BVar(fw(win, &mut o)?),
             _ => return None,
@@ -2760,6 +2781,9 @@ pub fn verify(bytes: &[u8]) -> Outcome {
     impl Visit<'_> for Check {
         type Error = std::convert::Infallible;
         fn supports_byte_arrays(&self) -> bool {
+            true
+        }
+        fn supports_nondep(&self) -> bool {
             true
         }
     }
@@ -2833,6 +2857,27 @@ mod tests {
         assert!(matches!(err.outcome(), Outcome::Declined(_)));
         frame(include_bytes!("../tests/vectors/accept/norefl.susz"), &old).unwrap();
     }
+    #[test]
+    fn appendix_e_reader_declines_nondep() {
+        let old = Framing {
+            known_flags: |id| {
+                if id == 9 {
+                    None
+                } else {
+                    format::known_flags(id)
+                }
+            },
+            ..SUSZ_FRAMING
+        };
+        let bytes = include_bytes!("../tests/vectors/accept/nondep.susz");
+        let err = frame(bytes, &old).unwrap_err();
+        assert_eq!(
+            (err.class, err.place),
+            (Class::MustUnderstand, Place::Directory)
+        );
+        assert!(matches!(err.outcome(), Outcome::Declined(_)));
+    }
+
     #[test]
     fn application_pair_matches_checked_varints() {
         // Every possible pattern of continuation bits, including a

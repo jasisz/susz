@@ -98,8 +98,7 @@ export itself: a theorem whose proof names a constant declared after it.
 `pack` writes such an export as it is, and `verify` reports that theorem.
 
 `unpack` turns a Susz file back into ndjson. Packing that again gives the same
-bytes. `mdata` and `letE`'s `nondep` flag are dropped on the way in, so they
-don't come back. With `-` as the output, `unpack` writes the ndjson to
+bytes. Packing drops `mdata` and keeps `letE.nondep`. With `-` as the output, `unpack` writes the ndjson to
 stdout as it goes, so it can feed a checker through a pipe without the
 ndjson ever touching the disk (CFSG's is 169 GB):
 `susz unpack cfsg.susz - | checker`. A file output only appears once it is
@@ -184,7 +183,7 @@ two lines are the same for both forms of one export. On stderr it says what
 it read (names, levels, expressions: those counts differ between the forms,
 since Susz drops `mdata`). The digest is SHA-256, over every declaration in
 order, with names, levels and expressions hashed by structure. Ids, the
-order of the records, the Susz layout, `mdata` and `letE`'s `nondep` flag
+order of the records, the Susz layout and `mdata`
 don't count; everything else in a declaration does, and so does the order
 of the declarations. It is specified byte for byte in [spec section
 9.3](docs/spec.md#93-digest), so anyone can compute it with their own code.
@@ -199,8 +198,7 @@ or how many declarations differ, the first ten of them by name (`changed`,
 two hold the same declarations in another order.
 
 With `--kernel` it computes the kernel digest instead ([spec
-9.4](docs/spec.md#94-kernel-digest)): what a kernel checks, not what an
-exporter happened to write. Binder names (of `forallE`, `lam`, `letE`) and
+9.4](docs/spec.md#94-kernel-digest)) to compare exporters. Binder names (of `forallE`, `lam`, `letE`) and
 binder info do not count, and an inductive block's recursors count as a
 set, not in the order they are listed. Everything else counts as in the
 exact digest, including declaration names, level parameter names and the
@@ -310,6 +308,13 @@ and in proofs, including delayed proofs. By default `decode` declines a
 file with the BYTEARRAY section before handing over any records, even
 when the only literal is inside a proof. A binary built with Susz 0.7.1
 declines such a file when opening it. See [spec Appendix E](docs/spec.md#appendix-e-byte-array-literals-2026-12-21).
+
+`Expr::Let(name, ty, value, body, nondep)` preserves the exported flag.
+Opt in with `supports_nondep` to read files announcing NONDEP, including
+proof-only uses. `Packer::let_e` writes false and `let_e_with_nondep`
+takes the bit explicitly. Both digests keep it. The kernel digest ignores
+binder names and info even when they affect nested inductive types.
+Use Kompot for verdict reuse. See [Appendix F](docs/spec.md#appendix-f-nondependent-lets-2026-12-22).
 
 For supported files and a visitor that opens every block and runs to
 completion, `decode` and `verify` agree on acceptance and error location.

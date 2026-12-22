@@ -811,10 +811,10 @@ impl Reader {
             let Some((n, q)) = num(b, q + 8) else {
                 return Ok(None);
             };
-            let q = if lit(b, q, b",\"nondep\":false,\"type\":") {
-                q + 23
+            let (q, nondep) = if lit(b, q, b",\"nondep\":false,\"type\":") {
+                (q + 23, false)
             } else if lit(b, q, b",\"nondep\":true,\"type\":") {
-                q + 22
+                (q + 22, true)
             } else {
                 return Ok(None);
             };
@@ -830,7 +830,7 @@ impl Reader {
             if !lit(b, q, b"}}\n") {
                 return Ok(None);
             }
-            pk.let_e(i, n, t, v, body)?;
+            pk.let_e(i, n, t, v, body, nondep)?;
             return Ok(Some(q + 3));
         }
         if lit(b, q, b",\"proj\":{\"idx\":") {

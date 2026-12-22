@@ -1,8 +1,7 @@
 //! Susz 1 back to lean4export 3.1/3.2 ndjson
 //! (the flags of 3.2 where the file has them). Names and levels keep their ids;
 //! expressions are numbered in the order written, each proof block right
-//! before its theorem. What packing drops (spec 9.1) stays dropped:
-//! `letE.nondep` is written `false`. Packing the output again gives the
+//! before its theorem. Packing the output again gives the
 //! same Susz bytes.
 
 use crate::format;
@@ -96,8 +95,8 @@ fn expr_line(out: &mut String, ie: u64, e: &Expr, r: &dyn Fn(&Ref) -> u64) {
         Expr::Pi(bi, n, t, b) => {
             let _ = write!(out, "{{\"forallE\":{{\"binderInfo\":\"{}\",\"body\":{},\"name\":{n},\"type\":{}}},\"ie\":{ie}}}", BINDER[*bi as usize], r(b), r(t));
         }
-        Expr::Let(n, t, v, b) => {
-            let _ = write!(out, "{{\"ie\":{ie},\"letE\":{{\"body\":{},\"name\":{n},\"nondep\":false,\"type\":{},\"value\":{}}}}}", r(b), r(t), r(v));
+        Expr::Let(n, t, v, b, nondep) => {
+            let _ = write!(out, "{{\"ie\":{ie},\"letE\":{{\"body\":{},\"name\":{n},\"nondep\":{nondep},\"type\":{},\"value\":{}}}}}", r(b), r(t), r(v));
         }
         Expr::Nat(b) => {
             let _ = write!(

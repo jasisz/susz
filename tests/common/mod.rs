@@ -17,6 +17,9 @@ pub fn lazy_outcome(bytes: &[u8]) -> Outcome {
         fn supports_byte_arrays(&self) -> bool {
             true
         }
+        fn supports_nondep(&self) -> bool {
+            true
+        }
         fn open_block(&mut self, _: &BlockRef) -> bool {
             false
         }
@@ -93,6 +96,9 @@ struct Logger {
 impl<'a> Visit<'a> for Logger {
     type Error = ();
     fn supports_byte_arrays(&self) -> bool {
+        true
+    }
+    fn supports_nondep(&self) -> bool {
         true
     }
     fn name(&mut self, id: u32, prefix: u32, part: Component<'a>) -> Result<(), ()> {

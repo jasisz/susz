@@ -431,6 +431,7 @@ pub struct Pk {
     pub needs_flags: bool,
     // At least one byte array literal, wherever the writer places it.
     pub byte_arrays: bool,
+    pub nondep: bool,
     // parsing a range on a worker: no owners or canonical names made here
     pub worker: bool,
     pub fl: bool,
@@ -488,6 +489,7 @@ impl Pk {
             meta: Vec::new(),
             needs_flags: false,
             byte_arrays: false,
+            nondep: false,
             worker: false,
             fl: false,
             dmeta: Vec::new(),
@@ -713,11 +715,16 @@ impl Pk {
         }
         self.new_leaf(ie)
     }
-    pub fn let_e(&mut self, ie: u64, n: u64, t: u64, v: u64, b: u64) -> R<()> {
+    pub fn let_e(&mut self, ie: u64, n: u64, t: u64, v: u64, b: u64, nondep: bool) -> R<()> {
         self.xstart(ie)?;
         let nn = self.nm(n)?;
         let (kt, kv, kb) = (self.eref(t)?, self.eref(v)?, self.eref(b)?);
-        self.xbuf.push(13);
+        self.nondep |= nondep;
+        self.xbuf.push(if nondep {
+            crate::format::T_LET_NONDEP
+        } else {
+            crate::format::T_LET
+        });
         for x in [nn, kt, kv, kb] {
             wv(&mut self.xbuf, x as u64);
         }
@@ -1271,13 +1278,14 @@ impl Pk {
         if json::has(fs, "letE") {
             let o = json::obj(fs, "letE")?;
             json::exact(o, &["body", "name", "nondep", "type", "value"])?;
-            json::boolean(o, "nondep")?;
+            let nondep = json::boolean(o, "nondep")?;
             return self.let_e(
                 ie,
                 json::int(o, "name")?,
                 json::int(o, "type")?,
                 json::int(o, "value")?,
                 json::int(o, "body")?,
+                nondep,
             );
         }
         if json::has(fs, "natVal") {

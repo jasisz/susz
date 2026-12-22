@@ -622,6 +622,9 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     if pk.byte_arrays {
         dir.push((format::SEC_BYTE_ARRAY, format::MUST_UNDERSTAND, moff, 0));
     }
+    if pk.nondep {
+        dir.push((format::SEC_NONDEP, format::MUST_UNDERSTAND, moff, 0));
+    }
     dir.push((format::SEC_MAIN, format::MUST_UNDERSTAND, moff, mlen));
     let poff = sink.total;
     let plen = proofs.len() as u64;
@@ -1521,7 +1524,7 @@ fn xchildren(
                 level(rv(xb, &mut q) as u32);
             }
         }
-        13 => {
+        format::T_LET | format::T_LET_NONDEP => {
             name(rv(xb, &mut q) as u32);
             for _ in 0..3 {
                 ch(rv(xb, &mut q) as u32);
@@ -1550,7 +1553,7 @@ fn rec_end(xb: &[u8], off: usize) -> usize {
                 rv(xb, &mut q);
             }
         }
-        13 => {
+        format::T_LET | format::T_LET_NONDEP => {
             for _ in 0..4 {
                 rv(xb, &mut q);
             }
@@ -1574,8 +1577,8 @@ fn main_other(xb: &[u8], off: usize, out: &mut Vec<u8>, mref: impl Fn(u32) -> u6
     let tag = xb[off];
     let mut q = off + 1;
     match tag {
-        13 => {
-            out.push(13);
+        format::T_LET | format::T_LET_NONDEP => {
+            out.push(tag);
             wv(out, rv(xb, &mut q));
             for _ in 0..3 {
                 let c = rv(xb, &mut q) as u32;
@@ -1626,7 +1629,7 @@ fn owned_other(
                 wv(buf, level_f[l] as u64);
             }
         }
-        13 => {
+        format::T_LET | format::T_LET_NONDEP => {
             let n = rv(xb, &mut q) as usize;
             wv(buf, name_f[n] as u64);
             for _ in 0..3 {

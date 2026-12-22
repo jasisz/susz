@@ -2,7 +2,8 @@
 
 Version: Susz 1 (major 1), 2026-11-12; revised 2026-11-24 (flagged
 inductive blocks, Appendix C), 2026-11-24 (blocks without
-`isReflexive`, Appendix D) and 2026-12-21 (byte array literals, Appendix E).
+`isReflexive`, Appendix D), 2026-12-21 (byte array literals, Appendix E)
+and 2026-12-22 (`letE.nondep`, Appendix F).
 
 Susz (`.susz`) is a binary form of a Lean 4 kernel export. It holds the
 records of a lean4export 3.1 or 3.2 ndjson file, with no text to parse. A proof that
@@ -16,8 +17,8 @@ MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 Sections 1 to 10 are normative. Section 11 describes the test vectors.
 Appendix A lists the choices we made and why. The text refers to them as A.1
 to A.15. Appendix B lists the changes from internal version 2. Appendix C
-lists the 2026-11-24 revision, Appendix D the second one of that day and
-Appendix E the 2026-12-21 revision.
+lists the 2026-11-24 revision, Appendix D the second one of that day,
+Appendix E the 2026-12-21 revision and Appendix F the 2026-12-22 revision.
 [`OPEN.md`](OPEN.md) tells which questions came up while implementing. Their
 answers are now part of the sections below.
 
@@ -157,7 +158,8 @@ end-magic = 5A 53 55 53                                           ; "ZSUS"
 | 6 | FLAGS | yes | iff some kind-7 or kind-8 declaration exists (then no kind-5 one does) | none: the section MUST be empty (length 0) |
 | 7 | NOREFL | yes | iff some kind-8 declaration exists (then no kind-5 or kind-7 one does) | none: the section MUST be empty (length 0) |
 | 8 | BYTEARRAY | yes | required for tag 20 in MAIN or any proof block | empty (length 0) |
-| 9..0x7FFF | reserved (część na kompot) | | | |
+| 9 | NONDEP | yes | required for tag 21 in MAIN or any proof block | empty (length 0) |
+| 10..0x7FFF | reserved (część na kompot) | | | |
 | 0x8000..0xFFFF | private / experimental | | | never in canonical files |
 
 - A known id whose flags differ from the table is a structural error.
@@ -205,6 +207,10 @@ end-magic = 5A 53 55 53                                           ; "ZSUS"
   BYTEARRAY is a structural error (class `tag`) at that record, before
   reading its length. An unused BYTEARRAY is allowed in a noncanonical
   file. Canonical packers MUST omit it when unused (section 9).
+- NONDEP enables `letE.nondep = true` throughout the file. The section
+  MUST be empty. Tag 21 without NONDEP is a structural error (class `tag`)
+  at the record, before reading its fields. As with BYTEARRAY an unused
+  marker is allowed only in a noncanonical file.
 
 ## 5. MAIN section
 
@@ -241,7 +247,7 @@ distance** `d`. It names the expression whose id is (next expression id) −
 | 10 | `app` | fn: back, arg: back |
 | 11 | `lam` | binder: enum, name, type: back, body: back |
 | 12 | `forallE` | binder: enum, name, type: back, body: back |
-| 13 | `letE` | name, type: back, value: back, body: back |
+| 13 | `letE` (`nondep = false`) | name, type: back, value: back, body: back |
 | 14 | `natVal` | value: nat |
 | 15 | `strVal` | value: string |
 | 16 | `proj` | struct: name, field: varint, expr: back |
@@ -249,6 +255,7 @@ distance** `d`. It names the expression whose id is (next expression id) −
 | 18 | declaration | kind: enum, fields per kind (5.2) |
 | 19 | frontier entry | kind: enum (0 name, 1 level, 2 expression), back: varint |
 | 20 | `byteArrayVal` | value: bytes (requires BYTEARRAY) |
+| 21 | `letE` (`nondep = true`) | as tag 13 (requires NONDEP) |
 | other | | structural error |
 
 Tag 20 holds the octets in order. All byte sequences are valid, including
@@ -373,7 +380,7 @@ The block of the first kind-6 declaration starts the section. Each next block
 starts where the one before ended. The blocks MUST fill the section exactly.
 A reader checks this from the MAIN section alone, before it decodes any
 block. A block MUST hold exactly `block-exprs` records, all of them
-expression records (tags 7-16, also 20 with BYTEARRAY), and MUST end
+expression records (tags 7-16, 20 with BYTEARRAY, 21 with NONDEP), and MUST end
 right after the last one. Its last expression is the theorem's value.
 
 Inside the block of theorem `T`:
@@ -558,7 +565,7 @@ it finds.
    then a decline for an unknown must-understand section, the first one in
    directory order. So a file with a malformed directory is rejected, even
    if it also needs an unknown section.
-4. The lengths of FLAGS, NOREFL and BYTEARRAY (they MUST be 0), class
+4. The lengths of FLAGS, NOREFL, BYTEARRAY and NONDEP (they MUST be 0), class
    `flags-section` at the entry's length field, the first such entry in
    directory order. Then PAD's
    all-zero rule, at the first non-zero byte.
@@ -635,7 +642,8 @@ packers produce identical bytes.
   so it starts at offset 16, where MAIN starts), NOREFL (id 7, only when
   some kind-8 declaration exists, empty, at offset 16 too), BYTEARRAY
   (id 8, empty, at offset 16, if and only if tag 20 occurs anywhere in
-  MAIN or PROOFS), MAIN (id 1), PROOFS (id 2, only when
+  MAIN or PROOFS), NONDEP (id 9, empty, at offset 16, if and only if
+  tag 21 occurs anywhere in MAIN or PROOFS), MAIN (id 1), PROOFS (id 2, only when
   some kind-6 declaration exists), INDEX (id 5), SOURCE (id 3). This is not
   id order.
 - An inductive block whose types carry the five flags in the export is
@@ -663,14 +671,14 @@ them.
   reference to an `mdata` expression is written as a reference to the
   expression it wraps (A.7). A packer reads an `mdata` record with or without
   its `data` key (lean4export writes it, some other exporters do not).
-- `letE.nondep`, which only elaboration uses.
 - The export's own numeric ids (`in`, `il`, `ie`). Susz numbers items itself,
   and MAIN expression ids differ from the export's.
 - Where expressions sit in the export's line order, beyond what section 9
   keeps. Declaration order is kept exactly.
 
-Everything else in a lean4export 3.1 or 3.2 record is kept, the flags of
-3.2 included. A packer MUST refuse an
+A packer MUST read `letE.nondep` as a boolean and write tag 13 for false,
+tag 21 for true. Everything else in a lean4export 3.1 or 3.2 record is
+kept, the flags of 3.2 included. A packer MUST refuse an
 export record or field it does not know. It never drops one silently.
 
 ### 9.2 Packer input (normative)
@@ -740,7 +748,7 @@ export with a type without flags has no digest.
 It is computed on structure. Ids, line order, the Susz layout (MAIN or
 proof block, frontier, INDEX, SOURCE, PAD) do not count, and neither does
 what section 9.1 drops: an `mdata` expression has the hash of the
-expression it wraps, and `letE.nondep` is not hashed. Everything else in a
+expression it wraps. Everything else in a
 declaration counts, and so does the order of the declarations.
 
 **Hashes.** `SHA256` is SHA-256 (FIPS 180-4). The hash of a name, a level
@@ -775,11 +783,12 @@ field is one of:
 | `0x23` | `app` | fn: h, arg: h |
 | `0x24` | `lam` | binder: u8, name: h, type: h, body: h |
 | `0x25` | `forallE` | binder: u8, name: h, type: h, body: h |
-| `0x26` | `letE` | name: h, type: h, value: h, body: h |
+| `0x26` | `letE` (false) | name: h, type: h, value: h, body: h |
 | `0x27` | `natVal` | value: bytes, the canonical decimal |
 | `0x28` | `strVal` | value: bytes (UTF-8) |
 | `0x29` | `proj` | struct: h, field: u64, expr: h |
 | `0x2e` | `byteArrayVal` | value: bytes (decoded octets) |
+| `0x2f` | `letE` (true) | as `0x26` |
 
 Binder: 0 default, 1 implicit, 2 strict implicit, 3 instance implicit, as in
 section 5.1 (ndjson `default`, `implicit`, `strictImplicit`,
@@ -837,10 +846,9 @@ not qualified, it is this one, the exact digest.
 
 ### 9.4 Kernel digest
 
-The kernel digest compares what a kernel checks. Two exports of one Lean
-build by different exporters can differ in metadata that no kernel looks
-at: binder names, binder info, the order in which an inductive block lists
-its recursors. Their exact digests differ; their kernel digests do not. A
+The kernel digest compares exports modulo binder names, binder info and
+the order in which an inductive block lists its recursors. Equal kernel
+digests do not guarantee equal verdicts (Appendix F). A
 tool that prints a kernel digest MUST compute it as follows, and MUST label
 it as the kernel digest wherever it could be taken for the exact one.
 
@@ -853,7 +861,8 @@ It is the exact digest of section 9.3, with these changes and no others.
 | --- | --- | --- |
 | `0x2a` | `lam` | type: h, body: h |
 | `0x2b` | `forallE` | type: h, body: h |
-| `0x2c` | `letE` | type: h, value: h, body: h |
+| `0x2c` | `letE` (false) | type: h, value: h, body: h |
+| `0x30` | `letE` (true) | as `0x2c` |
 
 Every other name, level and expression node is hashed as in section 9.3,
 so a node with no binder in it has the same hash in both digests.
@@ -889,9 +898,9 @@ both, and neither does a file with a declaration in it (a file with none
 has `SHA256("")` in both).
 
 **What is left out, and why.** A kernel identifies a bound variable by its
-de Bruijn index, never by the binder's name, and it type checks and
-compares terms without binder info (Lean's own `Expr.eqv` ignores both).
-It finds a recursor by its name: the order of the `recs` list says nothing
+de Bruijn index. Lean's `Expr.eqv` ignores both names and binder info,
+as does this digest. Nested occurrence lookup is stricter (Appendix F).
+The kernel finds a recursor by its name: the order of the `recs` list says nothing
 the names do not (the auxiliary recursors of a nested inductive, `rec_1`,
 `rec_2`, …, are numbered by name, and exporters list them in different
 orders).
@@ -926,8 +935,7 @@ orders).
   Neither digest unfolds a literal to constructors. Tag `0x2e` and its
   `u64` byte count and raw bytes are the same in both views.
 
-What section 9.1 drops (`mdata`, `letE.nondep`) is left out of both
-digests.
+Both digests distinguish `letE.nondep` and ignore `mdata`.
 
 **Example.** `fun (x : Nat) => x` with any binder name and binder info:
 `const Nat` is the first 16 bytes of `SHA256(22 ‖ h(Nat) ‖ 00 00 00 00 00
@@ -972,7 +980,8 @@ Canonical packers MUST agree byte for byte on every corpus file.
 - **Accept:** minimal file (one axiom); MAIN-only file (no PROOFS); file with
   blocks; a block naming frontier items of each kind; varint edge values (0,
   127, 128, 2^63, 2^64−1); `nat` 0, 255, 256, 2^64, 2^200; strings with NUL
-  and 4-byte UTF-8; empty and non-UTF-8 byte arrays with BYTEARRAY;
+  and 4-byte UTF-8; empty and non-UTF-8 byte arrays with BYTEARRAY,
+  both let tags in a file with NONDEP, in MAIN and PROOFS,
   unknown informational section; PAD; a flagged inductive
   block with FLAGS; flagged blocks without `isReflexive` with FLAGS and
   NOREFL. The declarations in
@@ -995,7 +1004,8 @@ Canonical packers MUST agree byte for byte on every corpus file.
   not empty; a flag byte 2; a kind-8 record without NOREFL; a kind-8
   record without FLAGS; a kind-7 record with NOREFL; NOREFL without a
   kind-8 record; NOREFL not empty; tag 20 without BYTEARRAY, non-empty
-  BYTEARRAY, truncated byte array;
+  BYTEARRAY, truncated byte array, tag 21 without NONDEP in MAIN or a
+  proof, non-empty NONDEP,
   declaration kind 9. The rule P vectors are
   declaration failures, not malformed files, but they sit with the reject
   vectors because the outcome is rejected.
@@ -1074,7 +1084,8 @@ new magic (A.5). Susz 1 readers do not read the internal versions 0, 1 and
 
 **R5. Tag 19.** Tag 19 is only the MAIN frontier entry. Proof blocks have no
 tag 19, because they have no marks. Tag 17 is retired (A.7). Block records
-are tags 7-16, plus tag 20 with BYTEARRAY (Appendix E).
+are tags 7-16, plus tag 20 with BYTEARRAY (Appendix E) and tag 21 with
+NONDEP (Appendix F).
 
 **R6. Marks, `placed`, the literal constants.** Susz 1 removes all three
 from the format. Rule P (section 6) and unique declared names (section 5.2,
@@ -1349,3 +1360,29 @@ look inside otherwise deferred proof blocks. The reader checks the
 permission at each use instead. An export without byte array literals
 retains its previous bytes, INDEX and digests, including when a kernel
 can produce a byte array by reducing a projection.
+
+## Appendix F. Nondependent lets (2026-12-22)
+
+Lean's exporter now keeps `letE.nondep` (lean4#17291). Take two
+constructors with fields `List (let x := 0; T)` and `List (have x := 0; T)`.
+The kernel makes two auxiliary types. It strips `mdata` in the parameters,
+then compares the applications by `Expr.equal`, including binder names,
+binder info and `nondep`. Replay compares the recursors by `Expr.eqv`,
+which still compares `nondep`. Neither comparison reduces the lets.
+
+A false let keeps tag 13, a true let has tag 21 with the very same fields.
+This costs no byte per let and needs no separate stream to consult when
+opening a proof. One empty NONDEP section costs 24 bytes per file that
+uses tag 21. As in Appendix E a reader checks permission at each use,
+so it can defer a proof. A reader of Appendix E declines at the directory
+with “needs section 9”. With no true let the bytes, INDEX and both
+digests are unchanged. Old exports that lost the distinction cannot
+recover it by repacking.
+
+Tags `0x2f` and `0x30` keep true lets distinct in both digests. The kernel
+digest retains its historical treatment of binder names and info, even
+in an inductive block. For example, changing the second of two identical
+`List ((x : Nat) → T)` fields to `List ({x : Nat} → T)` leaves that digest
+unchanged but can invalidate `numNested`. A tool MUST NOT reuse a kernel
+verdict on the strength of the kernel digest. Kompot section 5 uses the
+whole inductive block with all three fields.

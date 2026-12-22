@@ -1,16 +1,16 @@
 //! The digest of the declarations a file holds (spec 9.3): every
 //! declaration in order, with names, levels and expressions hashed by
 //! structure with SHA-256, so the export's ids, the Susz layout, proof
-//! blocks, `mdata` and `letE.nondep` do not count. Computed from a Susz file
+//! blocks and `mdata` do not count. Computed from a Susz file
 //! ([`susz`], read directly with the reader) and from an ndjson export
 //! ([`ndjson`], read with a parser of its own, which shares no code with the
 //! packer's), so that comparing the two shows whether a Susz file holds the
 //! declarations of an export, and which declaration differs if not.
 //!
 //! Two views (spec 9.3, 9.4): [`View::Exact`] hashes everything a
-//! declaration says; [`View::Kernel`] leaves out what a kernel does not look
-//! at (binder names, binder info, the order of an inductive block's
-//! recursors), so two exports that differ only in that compare the same.
+//! declaration says; [`View::Kernel`] ignores binder names and info and
+//! recursor order. Nested occurrences can depend on both binder fields.
+//! Never reuse a verdict on this comparison (see Kompot section 5).
 //!
 //! Memory: one 16-byte hash for each name, level and expression id, in
 //! tables grown a page at a time (no copies on growth). With names asked
@@ -49,6 +49,8 @@ pub mod tag {
     pub const PROJ: u8 = 0x29;
     /// 0x2a..=0x2d are already used for kernel binders and NAT_LE.
     pub const BYTE_ARRAY: u8 = 0x2e;
+    pub const LET_NONDEP: u8 = 0x2f;
+    pub const K_LET_NONDEP: u8 = 0x30;
     pub const AXIOM: u8 = 0x40;
     pub const DEF: u8 = 0x41;
     pub const THM: u8 = 0x42;
@@ -85,7 +87,7 @@ pub enum View {
     /// Everything a declaration says (spec 9.3).
     #[default]
     Exact,
-    /// What a kernel checks (spec 9.4): no binder names (`forallE`, `lam`,
+    /// Exporter comparison (spec 9.4), unsuitable for verdict reuse: no binder names (`forallE`, `lam`,
     /// `letE`), no binder info, and an inductive block's recursors as a set.
     Kernel,
 }
@@ -141,8 +143,7 @@ pub struct Enc {
     /// instead of their decimal: not the digest, but the same equality.
     nat_le: bool,
     /// Binder names (`forallE`, `lam`, `letE`) hashed as sixteen zero
-    /// bytes: no kernel reads them, so they do not change a verdict
-    /// (Kompot section 5). Binder info stays.
+    /// bytes outside inductive blocks (Kompot section 5). Binder info stays.
     nameless: bool,
 }
 
@@ -187,14 +188,19 @@ impl Enc {
     /// hashes equal exactly when the exact digest's are (a literal's
     /// minimal digits and its canonical decimal determine each other), and
     /// no literal is converted to decimal, which for CFSG's literals of
-    /// millions of digits is nearly all of the digest's time. Binder names
-    /// are left out (Kompot section 5): node hashes are equal when the
-    /// exact digest's are equal up to binder names.
+    /// millions of digits is nearly all of the digest's time. Leaves out
+    /// binder names outside inductive blocks (Kompot section 5).
     pub fn for_parts() -> Enc {
         Enc {
             nat_le: true,
             nameless: true,
             ..Enc::new()
+        }
+    }
+    pub(crate) fn for_inductive_parts() -> Enc {
+        Enc {
+            nameless: false,
+            ..Enc::for_parts()
         }
     }
     pub fn view(&self) -> View {
@@ -301,15 +307,30 @@ impl Enc {
     }
     /// `letE`. The kernel view leaves out the name.
     pub fn let_e(&mut self, n: &Node, t: &Node, v: &Node, body: &Node) -> Node {
+        self.let_e_with_nondep(n, t, v, body, false)
+    }
+    /// As let_e, keeping the exported nondep bit in both views.
+    pub fn let_e_with_nondep(
+        &mut self,
+        n: &Node,
+        t: &Node,
+        v: &Node,
+        body: &Node,
+        nondep: bool,
+    ) -> Node {
         if self.kernel {
-            let b = self.start(tag::K_LET);
+            let b = self.start(if nondep {
+                tag::K_LET_NONDEP
+            } else {
+                tag::K_LET
+            });
             b.extend_from_slice(t);
             b.extend_from_slice(v);
             b.extend_from_slice(body);
             return self.done();
         }
         let n = if self.nameless { &NAMELESS } else { n };
-        let b = self.start(tag::LET);
+        let b = self.start(if nondep { tag::LET_NONDEP } else { tag::LET });
         b.extend_from_slice(n);
         b.extend_from_slice(t);
         b.extend_from_slice(v);
@@ -1183,7 +1204,9 @@ pub(crate) fn susz_expr<N: Nodes + ?Sized, X: Nodes + ?Sized>(
         Expr::App(f, a) => enc.app(&r(f), &r(a)),
         Expr::Lam(bi, n, t, b) => enc.binder(false, *bi, &nm.node(*n), &r(t), &r(b)),
         Expr::Pi(bi, n, t, b) => enc.binder(true, *bi, &nm.node(*n), &r(t), &r(b)),
-        Expr::Let(n, t, v, b) => enc.let_e(&nm.node(*n), &r(t), &r(v), &r(b)),
+        Expr::Let(n, t, v, b, nondep) => {
+            enc.let_e_with_nondep(&nm.node(*n), &r(t), &r(v), &r(b), *nondep)
+        }
         // minimal little-endian bytes to canonical decimal
         Expr::Nat(b) if enc.nat_le => enc.nat_le(b),
         Expr::Nat(b) => enc.nat(crate::format::nat_to_decimal(b).as_bytes()),
@@ -1790,12 +1813,10 @@ impl Nd {
             b"letE" => {
                 let mut keys = Keys::of(&["name", "type", "value", "body", "nondep"]);
                 let mut x = [0u64; 4];
+                let mut nondep = false;
                 p.members(|p, k| {
                     match keys.see(k)? {
-                        // elaboration only: read, not hashed (spec 9.1)
-                        4 => {
-                            p.boolean()?;
-                        }
+                        4 => nondep = p.boolean()?,
                         i => x[i] = p.int()?,
                     }
                     Ok(())
@@ -1807,7 +1828,7 @@ impl Nd {
                     self.expr(x[2])?,
                     self.expr(x[3])?,
                 );
-                Line::Expr(self.enc.let_e(&n, &t, &v, &b), false)
+                Line::Expr(self.enc.let_e_with_nondep(&n, &t, &v, &b, nondep), false)
             }
             b"natVal" => {
                 let d = p.string()?;

@@ -12,7 +12,7 @@
 //! The hashes are the exact digest's node hashes but for Nat literals,
 //! hashed by their little-endian digits (the same equality without
 //! converting CFSG's huge literals to decimal), and for binder names, left
-//! out because no kernel reads them ([`Enc::for_parts`]).
+//! out except in inductive blocks ([`Enc::for_parts`]).
 //!
 //! MAIN is read in one thread (its records are checked in order); its
 //! expressions are hashed after, in parallel by depth (each expression's
@@ -449,6 +449,73 @@ pub(crate) fn by_levels_in<S>(
     }
 }
 
+// Lean compares binder names as well as info when it looks up a nested
+// occurrence. Keep them throughout inductive blocks, even when numNested
+// says zero: it is unchecked input, and a later block can copy these
+// constructors. A MAIN node may also occur outside such a block, where
+// hygienic renaming should still allow carry. Hash only this sub-DAG a
+// second time, in postorder without recursion.
+struct InductiveNodes(std::collections::HashMap<u32, Node>);
+
+impl Nodes for InductiveNodes {
+    fn node(&self, id: u32) -> Node {
+        self.0[&id]
+    }
+}
+
+fn inductive_nodes(
+    bytes: &[u8],
+    off: &[u64],
+    nm: &[Node],
+    lv: &[Node],
+    decls: &[read::Decl<'_>],
+) -> InductiveNodes {
+    let mut enc = Enc::for_inductive_parts();
+    let mut nodes = InductiveNodes(Default::default());
+    let mut stack = Vec::new();
+    for decl in decls {
+        let read::Decl::Inductive(ind) = decl else {
+            continue;
+        };
+        stack.extend(ind.types.iter().map(|t| (t.head.ty, false)));
+        stack.extend(ind.ctors.iter().map(|c| (c.head.ty, false)));
+        for rec in &ind.recs {
+            stack.push((rec.head.ty, false));
+            stack.extend(rec.rules.iter().map(|r| (r.rhs, false)));
+        }
+        while let Some((id, ready)) = stack.pop() {
+            if nodes.0.contains_key(&id) {
+                continue;
+            }
+            let e = read::main_expr_at(bytes, off[id as usize], id);
+            if ready {
+                let h = susz_expr(&mut enc, &e, nm, lv, &nodes, &[]);
+                nodes.0.insert(id, h);
+                continue;
+            }
+            stack.push((id, true));
+            let mut visit = |r: Ref| {
+                let Ref::Main(i) = r else { unreachable!() };
+                stack.push((i, false));
+            };
+            match e {
+                Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
+                    visit(a);
+                    visit(b);
+                }
+                Expr::Let(_, a, b, c, _) => {
+                    visit(a);
+                    visit(b);
+                    visit(c);
+                }
+                Expr::Proj(_, _, x) => visit(x),
+                _ => {}
+            }
+        }
+    }
+    nodes
+}
+
 /// The parts of every constant of a Susz file, reading it with every
 /// check of the reader ([`crate::verify`]): MAIN, every proof block with
 /// rule P, the trailer's counts, PROOFS' fill. The failure reported is the
@@ -511,7 +578,7 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
                     Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
                         d(a).max(d(b))
                     }
-                    Expr::Let(_, a, b, c) => d(a).max(d(b)).max(d(c)),
+                    Expr::Let(_, a, b, c, _) => d(a).max(d(b)).max(d(c)),
                     Expr::Proj(_, _, x) => d(x),
                     _ => 0,
                 };
@@ -575,6 +642,7 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
     }
     drop(levels);
     let lv = &lv[..];
+    let inductive = inductive_nodes(bytes, &off, nm, lv, &decls);
     // MAIN's expressions, by depth
     let ex: Vec<Node> = {
         let slots = Slots::new(off.len(), [0u8; 16]);
@@ -609,13 +677,13 @@ pub fn parts(bytes: &[u8], threads: usize) -> Result<Parts, digest::Error> {
                         unsafe { consts.set(c, x) };
                         c += 1;
                     };
-                    decl_consts(enc, nm, ex, &decls[d], &mut put);
+                    decl_consts(enc, nm, ex, &inductive, &decls[d], &mut put);
                 }
                 Ok(())
             },
         )?;
     }
-    drop(decls);
+    drop((decls, inductive));
     let mut out = Parts {
         consts: consts.into_vec(),
         decl_start,
@@ -659,6 +727,7 @@ fn decl_consts(
     enc: &mut Enc,
     nm: &[Node],
     ex: &[Node],
+    inductive: &InductiveNodes,
     decl: &read::Decl<'_>,
     put: &mut impl FnMut(ConstParts),
 ) {
@@ -677,7 +746,11 @@ fn decl_consts(
             });
         }
         d => {
-            let v = susz_decl(nm, ex, d, |v| ex[v as usize]);
+            let v = if matches!(d, read::Decl::Inductive(_)) {
+                susz_decl(nm, inductive, d, |v| inductive.node(v))
+            } else {
+                susz_decl(nm, ex, d, |v| ex[v as usize])
+            };
             let sig = enc.sig(&v);
             match &v {
                 DeclV::Inductive { types, ctors, recs } => {
@@ -780,7 +853,7 @@ pub fn max_named(
                     Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
                         r(a).max(r(b))
                     }
-                    Expr::Let(_, a, b, c) => r(a).max(r(b)).max(r(c)),
+                    Expr::Let(_, a, b, c, _) => r(a).max(r(b)).max(r(c)),
                     _ => 0,
                 };
                 ex.push(v);
@@ -845,7 +918,7 @@ pub fn max_named(
                     Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
                         r(a).max(r(b))
                     }
-                    Expr::Let(_, a, b, c) => r(a).max(r(b)).max(r(c)),
+                    Expr::Let(_, a, b, c, _) => r(a).max(r(b)).max(r(c)),
                     _ => 0,
                 };
                 local.push(v);
@@ -1018,7 +1091,7 @@ pub fn block_refs(
                 root(a);
                 root(b)
             }
-            Expr::Let(_, a, b, c) => {
+            Expr::Let(_, a, b, c, _) => {
                 root(a);
                 root(b);
                 root(c)
@@ -1091,7 +1164,7 @@ impl<'b> Terms<'b> {
                         Expr::App(a, b) | Expr::Lam(_, _, a, b) | Expr::Pi(_, _, a, b) => {
                             [NO, r(a), r(b), NO]
                         }
-                        Expr::Let(_, a, b, c) => [NO, r(a), r(b), r(c)],
+                        Expr::Let(_, a, b, c, _) => [NO, r(a), r(b), r(c)],
                         Expr::Nat(_) => [NO, NO, NO, LIT_NAT_SIG as u32],
                         Expr::Str(_) => [NO, NO, NO, LIT_STR_SIG as u32],
                         Expr::ByteArray(_) => [NO, NO, NO, LIT_BYTE_ARRAY_SIG as u32],
@@ -1244,6 +1317,7 @@ impl<'b> Terms<'b> {
                 if x != NO {
                     stack.push(x);
                 }
+
             }
         }
         out.sort_unstable();
@@ -1316,7 +1390,6 @@ pub fn named(bytes: &[u8], threads: usize) -> Result<Named, digest::Error> {
     }
     Ok(named)
 }
-
 
 #[cfg(test)]
 mod tests {

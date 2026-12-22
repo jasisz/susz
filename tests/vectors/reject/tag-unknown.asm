@@ -39,7 +39,7 @@ section MAIN
 14 nat:0                # expr 2: 0
 @d1 18 1 2 0 2 1 2 1 0 1 2      # decl 1: def Nat.zero : expr 1 := expr 2, regular 1, safe, all [2]
 8 0                     # expr 3: Prop
-! 21 0                  # expr 4
+! 22 0                  # expr 4
 7 1                     # expr 5: bvar 1
 7 2                     # expr 6: bvar 2
 9 6 1 2                 # expr 7: const Ind [u]

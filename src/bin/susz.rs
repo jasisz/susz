@@ -44,13 +44,14 @@ line with their number by kind. FILE is a Susz file (told by its magic) or
 an ndjson export; - reads either from stdin (zstd -d < x.zst | susz digest -).
 The digest hashes names, levels and expressions by structure: a Susz file
 and the export it was packed from give the same digest, and so do two
-exports that differ only in ids, layout, mdata or letE's nondep. With
+exports that differ only in ids, layout or mdata. With
 --each it first prints one line per declaration, in file order:
 DIGEST KIND NAME. With two files it compares them, and names the first
 declarations that differ. With --kernel it computes the kernel digest
-(spec 9.4) instead, what a kernel checks: binder names (forallE, lam,
+(spec 9.4) for comparing exporters. Binder names (forallE, lam,
 letE) and binder info do not count, nor the order of an inductive block's
-recursors; the output says (kernel). It exits 0 printed (or the same),
+recursors. Both digests keep nondep. Equal kernel digests do not imply
+equal verdicts for nested inductives. The output says (kernel). It exits 0 printed (or the same),
 1 different, 2 when a file is malformed, not a valid export, declined,
 unreadable or I/O.
 

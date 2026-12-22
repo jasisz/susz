@@ -437,11 +437,11 @@ fn pi(n: &'static str, bi: &'static str) -> E {
     E::Pi(n, bi, Box::new(c("A")), Box::new(c("A")))
 }
 
-// A kernel never reads binder names (section 5): renaming a binder
+// Outside inductive blocks (section 5), renaming a binder
 // (forallE, letE), as a new Lean does with hygienic names, changes no
 // part; its binder info does.
 #[test]
-fn binder_names_are_not_parts() {
+fn binder_names_outside_inductive_blocks_are_not_parts() {
     let at = |n: &'static str, bi: &'static str| {
         pack(
             &[

@@ -377,10 +377,22 @@ impl Packer {
         self.pk.bind(id, lam, bi, n, t, b)
     }
     /// Expression `id` is `let name : ty := value; body` (`"letE"`).
-    /// `nondep` is not kept (lean4export writes it; kernels do not read it).
+    /// Uses nondep = false, as in older exports.
     pub fn let_e(&mut self, id: u64, name: u64, ty: u64, value: u64, body: u64) -> R<()> {
+        self.let_e_with_nondep(id, name, ty, value, body, false)
+    }
+    /// A letE with its exported nondep bit (true for a Lean have).
+    pub fn let_e_with_nondep(
+        &mut self,
+        id: u64,
+        name: u64,
+        ty: u64,
+        value: u64,
+        body: u64,
+        nondep: bool,
+    ) -> R<()> {
         self.started()?;
-        self.pk.let_e(id, name, ty, value, body)
+        self.pk.let_e(id, name, ty, value, body, nondep)
     }
     /// Expression `id` is a Nat literal in decimal, as `natVal` holds it.
     pub fn nat_decimal(&mut self, id: u64, digits: &str) -> R<()> {

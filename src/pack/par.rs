@@ -214,6 +214,7 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
     let mut decls = 0u32;
     for w in ws.iter_mut() {
         pk.byte_arrays |= w.byte_arrays;
+        pk.nondep |= w.nondep;
         stream.extend_from_slice(&w.stream);
         super::give_back(std::mem::take(&mut w.stream));
         dmeta.extend_from_slice(&w.dmeta);

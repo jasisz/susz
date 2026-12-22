@@ -26,6 +26,8 @@ pub const SEC_FLAGS: u16 = 6;
 pub const SEC_NOREFL: u16 = 7;
 /// Empty must-understand section enabling byte array literals in MAIN and PROOFS.
 pub const SEC_BYTE_ARRAY: u16 = 8;
+/// Empty must-understand section enabling letE.nondep = true in MAIN and PROOFS.
+pub const SEC_NONDEP: u16 = 9;
 
 /// Directory flag bit 0.
 pub const MUST_UNDERSTAND: u16 = 1;
@@ -33,7 +35,9 @@ pub const MUST_UNDERSTAND: u16 = 1;
 /// The flags a known section id must carry, `None` for an unknown id.
 pub fn known_flags(id: u16) -> Option<u16> {
     match id {
-        SEC_MAIN | SEC_PROOFS | SEC_FLAGS | SEC_NOREFL | SEC_BYTE_ARRAY => Some(MUST_UNDERSTAND),
+        SEC_MAIN | SEC_PROOFS | SEC_FLAGS | SEC_NOREFL | SEC_BYTE_ARRAY | SEC_NONDEP => {
+            Some(MUST_UNDERSTAND)
+        }
         SEC_SOURCE | SEC_PAD | SEC_INDEX => Some(0),
         _ => None,
     }
@@ -50,6 +54,7 @@ pub fn section_name(id: u16) -> String {
         SEC_FLAGS => "FLAGS".into(),
         SEC_NOREFL => "NOREFL".into(),
         SEC_BYTE_ARRAY => "BYTEARRAY".into(),
+        SEC_NONDEP => "NONDEP".into(),
         n => format!("section {n}"),
     }
 }
@@ -136,6 +141,7 @@ pub const T_PROJ: u8 = 16;
 pub const T_DECL: u8 = 18;
 pub const T_FRONTIER: u8 = 19;
 pub const T_BYTE_ARRAY: u8 = 20;
+pub const T_LET_NONDEP: u8 = 21;
 
 /// Decode the unescaped JSON string of a byteArrayVal (spec 9.2).
 pub(crate) fn byte_array_from_hex(s: &[u8]) -> Option<Vec<u8>> {

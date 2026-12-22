@@ -202,6 +202,9 @@ impl<'a> Visit<'a> for Mark<'_> {
     fn supports_byte_arrays(&self) -> bool {
         true
     }
+    fn supports_nondep(&self) -> bool {
+        true
+    }
     fn name(&mut self, _: u32, prefix: u32, _: Component<'a>) -> Result<(), Infallible> {
         self.name_pre.push(prefix);
         Ok(())
@@ -350,9 +353,9 @@ impl Emit<'_> {
                 let (n, t, b) = (self.nid(*n), self.eref(t), self.eref(b));
                 self.pk.bind(ie, lam, *bi as u32, n, t, b)?
             }
-            Expr::Let(n, t, v, b) => {
+            Expr::Let(n, t, v, b, nondep) => {
                 let (n, t, v, b) = (self.nid(*n), self.eref(t), self.eref(v), self.eref(b));
-                self.pk.let_e(ie, n, t, v, b)?
+                self.pk.let_e(ie, n, t, v, b, *nondep)?
             }
             Expr::Nat(b) => self.pk.nat_le(ie, b)?,
             Expr::Str(s) => self.pk.strv(ie, s.as_bytes())?,
@@ -525,6 +528,9 @@ impl Emit<'_> {
 impl<'a> Visit<'a> for Emit<'_> {
     type Error = PackError;
     fn supports_byte_arrays(&self) -> bool {
+        true
+    }
+    fn supports_nondep(&self) -> bool {
         true
     }
     fn name(&mut self, id: u32, prefix: u32, part: Component<'a>) -> Result<(), PackError> {

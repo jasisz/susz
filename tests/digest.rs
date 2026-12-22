@@ -1,6 +1,6 @@
 // The digest (spec 9.3): a Susz file and its export give the same digest,
 // declaration by declaration; every change to a declaration changes it, and
-// what the format does not keep (ids, line order, mdata, nondep) does not.
+// what the format does not keep (ids, line order, mdata) does not.
 // The Susz side reads with the reader, the ndjson side with a parser of its
 // own; the packer writes the Susz files compared.
 
@@ -294,7 +294,7 @@ fn declaration_order_counts() {
     assert_eq!(x, y);
 }
 
-// Ids, the order of independent lines, mdata and nondep do not count.
+// Ids, the order of independent lines and mdata do not count.
 #[test]
 fn what_is_not_kept_does_not_count() {
     let b = base();
@@ -393,7 +393,7 @@ fn what_is_not_kept_does_not_count() {
     let mut l = b.clone();
     let i = find(&l, r#"{"ie":8,"#);
     l[i] = l[i].replace("\"nondep\":false", "\"nondep\":true");
-    assert_eq!(agree("nondep", &text(&l)).0, d0, "nondep");
+    assert_ne!(agree("nondep", &text(&l)).0, d0, "nondep");
     // spacing, key order, escapes, leading zeros
     let mut l = b.clone();
     let i = find(&l, r#"{"in":5,"#);

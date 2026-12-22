@@ -422,6 +422,16 @@ pub fn all() -> Vec<Vector> {
         Want::Accept,
     );
 
+    let nondep = BASE
+        .replace("section MAIN", "section NONDEP\nsection MAIN")
+        .replace("13 0 35 34 1", "21 0 35 34 1")
+        .replace("13 0 9 10 1", "21 0 9 10 1");
+    add(
+        "nondep",
+        header_note(&nondep, "a nondep let in MAIN and another inside a proof."),
+        Want::Accept,
+    );
+
     // decline
     let m =
         |base: &str, note: &str, pairs: &[(&str, &str)]| header_note(&mutate(base, pairs), note);
@@ -611,7 +621,7 @@ pub fn all() -> Vec<Vector> {
         r("enum-safety", "safety 3.", "@d1 18 1 2 0 2 1 2 1 0 1 2", "! @d1 18 1 2 0 2 1 2 1 3 1 2", Enum),
         r("enum-quot-kind", "quotient kind 4.", "@d4 18 4 12 1 4 1 0", "! @d4 18 4 12 1 4 1 4", Enum),
         r("enum-frontier-kind", "frontier kind 3.", "19 0 1                  # frontier name 0", "! 19 3 1                # frontier name 0", Enum),
-        r("tag-unknown", "an unknown tag in MAIN.", "7 0                     # expr 4", "! 21 0                  # expr 4", Tag),
+        r("tag-unknown", "an unknown tag in MAIN.", "7 0                     # expr 4", "! 22 0                  # expr 4", Tag),
         r("tag-0", "tag 0 in MAIN.", "7 0                     # expr 4", "! 0 0                   # expr 4", Tag),
         r("tag-17", "tag 17 (mdata, retired) in MAIN.", "7 0                     # expr 4", "! 17 1                  # expr 4", Tag),
         r("block-tag-19", "a frontier entry in a block.", "7 0                     # t3", "! 19 2 1                # t3", Tag),
@@ -807,6 +817,33 @@ pub fn all() -> Vec<Vector> {
             "NOREFL holds a byte.",
         ),
         Want::Reject(FlagsSection, Entry(1, 16)),
+    );
+    add(
+        "nondep-without-section",
+        m(
+            BASE,
+            "tag 21 in MAIN without NONDEP.",
+            &[("13 0 35 34 1", "! 21 0 35 34 1")],
+        ),
+        Want::Reject(Tag, Marked),
+    );
+    add(
+        "nondep-proof-without-section",
+        m(
+            BASE,
+            "tag 21 in a proof without NONDEP.",
+            &[("13 0 9 10 1", "! 21 0 9 10 1")],
+        ),
+        Want::Reject(Tag, Marked),
+    );
+    add(
+        "nondep-section-not-empty",
+        m(
+            &nondep,
+            "NONDEP holds a byte.",
+            &[("section NONDEP", "section NONDEP\nx:00")],
+        ),
+        Want::Reject(FlagsSection, Entry(0, 16)),
     );
     add(
         "byte-array-without-section",

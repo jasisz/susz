@@ -193,6 +193,9 @@ impl<'a> Visit<'a> for Scan {
     fn supports_byte_arrays(&self) -> bool {
         true
     }
+    fn supports_nondep(&self) -> bool {
+        true
+    }
     #[inline]
     fn expr(&mut self, id: u32, e: &Expr<'a>) -> Result<(), Infallible> {
         match e {
@@ -200,7 +203,7 @@ impl<'a> Visit<'a> for Scan {
             Expr::Lam(_, _, t, b) | Expr::Pi(_, _, t, b) => {
                 self.push(K_PAIR, main_id(t), main_id(b))
             }
-            Expr::Let(_, t, v, b) => {
+            Expr::Let(_, t, v, b, _) => {
                 self.push(K_LET, main_id(t), main_id(v));
                 self.lets.push((id, main_id(b)));
             }
@@ -423,7 +426,7 @@ impl<'s> Closure<'s> {
                 r(self, a);
                 r(self, b);
             }
-            Expr::Let(_, t, v, b) => {
+            Expr::Let(_, t, v, b, _) => {
                 r(self, t);
                 r(self, v);
                 r(self, b);

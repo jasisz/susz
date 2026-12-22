@@ -244,11 +244,14 @@ file it bound it to.
 A trace names parts of constants. Their equality between two Susz files
 is defined here; how a tool decides it (hashes, comparing terms) is its
 choice, since no hash is stored. Parts are defined on the exact encoding
-of Susz 9.3 with one change: the name of every binder (`forallE`, `lam`,
-`letE`) is left out, since no kernel reads it. They are not the kernel
-digest of 9.4: binder info stays, as a kernel MAY read it (Gruszka keeps
-it, Pestka does not), and 9.4 takes an inductive block's recursors as a
-set.
+of Susz 9.3 with binder names (`forallE`, `lam`, `letE`) left out only
+outside inductive blocks. Binder info and `letE.nondep` always count.
+Lean looks up nested occurrences by exact equality (Susz Appendix F).
+Keep binder names throughout each block, even with `numNested = 0`.
+The count needs checking and another block may copy the constructors.
+A shared expression can therefore need two hashes. Both trace carry
+and static keys use this rule. Use a carry tool implementing Appendix F
+with a kernel that distinguishes binder names in nested occurrences.
 
 - `sig`: the constant's 9.3 encoding with the `value` field and the
   `hints` field left out. For a member of an inductive block it is the
@@ -262,14 +265,14 @@ set.
 - `hints`: a definition's hints as encoded in 9.3. Kept apart from `sig`
   because a height changes whenever any definition below it changes.
 
-Equal parts are equal 9.3 encodings of the terms they reach, binder names
-aside: a tool MAY
+Equal parts are equal 9.3 encodings of the terms they reach, subject to
+the binder rule above. A tool MAY
 hash a natural number literal by any injective encoding of its value
 (susz hashes its little-endian digits), since that gives the same
 equality. Constants are matched between two Susz files by name, compared
 by value.
 
-Binder names are left out of parts, but a kernel may still see them: Gruszka keeps its term nodes 1:1 with MAIN ids, and MAIN ids tell apart terms that differ only in binder names. A renaming can then change which terms share a node, and so which reads a check makes, without changing any part. A carried trace may then miss a read the new check makes; the trap fails closed on it (a false alarm, the declaration checked again), and no verdict is wrong.
+Outside inductive blocks a kernel may still see binder names. Gruszka keeps its term nodes 1:1 with MAIN ids, and MAIN ids tell apart terms that differ only in binder names. A renaming can then change which terms share a node, and so which reads a check makes, without changing any part. A carried trace may then miss a read the new check makes; the trap fails closed on it (a false alarm, the declaration checked again), and no verdict is wrong.
 
 ## 6. TRACES
 
@@ -509,7 +512,7 @@ static keys of every declaration its records name, values included, so
 two equal keys mean equal content all the way down the dependencies. It
 needs no trace and no kernel: `carry` computes it for every declaration of
 S and of S', in file order. Like the parts (section 5) it is defined on
-Susz 9.3 without binder names, so a key also covers binder info.
+Susz 9.3 with the binder rule of section 5.
 
 **Names.** The names of a declaration's records, its sig names and its
 value names, are those of section 6.1 (the `all` lists of definitions,
@@ -901,8 +904,9 @@ changes were binder names alone: a new Lean names hygienic binders anew
 (`List.zipWith.match_1`, read by the heavy certificates of ch40261 and
 kmgen, differs between Lean 4.35 and 4.36 only there). Of the 164,017
 constants of Init, Std and Lean 4.35, 151,224 have equal 9.3 encodings in
-4.36 and 154,793 equal kernel digests. Section 5 now leaves binder names
-out; binder info stays (leaving it out too carried nothing more on the
+4.36 and 154,793 equal kernel digests. That experiment left binder names
+out everywhere. Section 5 now keeps them for inductive blocks.
+Binder info stays (leaving it out too carried nothing more on the
 pairs below). The slice pairs of the table above (Gruszka 74565a0, two
 workers, check with K'):
 
