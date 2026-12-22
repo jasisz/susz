@@ -22,13 +22,17 @@ pub const SEC_BINDING: u16 = 1;
 pub const SEC_PRODUCER: u16 = 2;
 pub const SEC_OUTCOMES: u16 = 3;
 pub const SEC_TRACES: u16 = 4;
+/// An older carry must decline even when neither Susz file has a true let.
+pub const SEC_INDUCTIVE_NAMES: u16 = 5;
 
 /// The flags a known section id must carry, `None` for an unknown id.
-/// Every known section is must-understand; ids 5 and up are reserved and
+/// Every known section is must-understand; ids 6 and up are reserved and
 /// read as unknown Susz sections are (skipped, or declined when flagged).
 pub fn known_flags(id: u16) -> Option<u16> {
     match id {
-        SEC_BINDING | SEC_PRODUCER | SEC_OUTCOMES | SEC_TRACES => Some(MUST_UNDERSTAND),
+        SEC_BINDING | SEC_PRODUCER | SEC_OUTCOMES | SEC_TRACES | SEC_INDUCTIVE_NAMES => {
+            Some(MUST_UNDERSTAND)
+        }
         _ => None,
     }
 }
@@ -40,6 +44,7 @@ pub fn section_name(id: u16) -> String {
         SEC_PRODUCER => "PRODUCER".into(),
         SEC_OUTCOMES => "OUTCOMES".into(),
         SEC_TRACES => "TRACES".into(),
+        SEC_INDUCTIVE_NAMES => "INDUCTIVE_NAMES".into(),
         n => format!("section {n}"),
     }
 }
@@ -777,7 +782,7 @@ fn put_name(out: &mut Vec<u8>, n: &[Component]) {
 }
 
 impl Kompot {
-    /// The file's bytes: BINDING, PRODUCER, OUTCOMES, TRACES. Each
+    /// BINDING, PRODUCER, OUTCOMES, TRACES and INDUCTIVE_NAMES. Each
     /// trace's reads and absent list are sorted and deduplicated on the way.
     ///
     /// Panics on what no valid file holds: not one outcome and one trace
@@ -808,6 +813,7 @@ impl Kompot {
                 (SEC_PRODUCER, MUST_UNDERSTAND, &producer),
                 (SEC_OUTCOMES, MUST_UNDERSTAND, &outcomes),
                 (SEC_TRACES, MUST_UNDERSTAND, &traces),
+                (SEC_INDUCTIVE_NAMES, MUST_UNDERSTAND, &[]),
             ],
             [c.consts, c.decls, c.names, 0],
         )
@@ -1134,6 +1140,7 @@ fn read_file(bytes: &[u8], mut keep: Option<Keep>) -> Result<Kompot, Error> {
                 };
                 traces = Some(read_traces(bytes, s, counts, &mut absent_max, kept.as_deref())?)
             }
+            SEC_INDUCTIVE_NAMES => Cur::new(bytes, s).done()?,
             // reserved ids without must-understand (the framing declined
             // those with it)
             _ => {}
@@ -2002,6 +2009,20 @@ mod tests {
     }
 
     #[test]
+    fn old_carry_declines_inductive_names() {
+        let old = Framing {
+            known_flags: |id| (1..=4).contains(&id).then_some(MU),
+            ..FRAMING
+        };
+        let b = sample().to_bytes();
+        let err = read::frame(&b, &old).unwrap_err();
+        assert_eq!(err.class, Class::MustUnderstand);
+        assert!(err.class.declines());
+        let legacy = with(|_| {}, COUNTS);
+        assert_eq!(Kompot::read(&legacy).unwrap(), sample());
+    }
+
+    #[test]
     fn unknown_sections() {
         let b = sample().bodies();
         let plus = |id: u16, flags: u16| {
@@ -2016,9 +2037,10 @@ mod tests {
                 COUNTS,
             )
         };
-        // ids 5 and up are reserved, as unknown Susz sections: skipped
+        assert_eq!(class_of(&plus(SEC_INDUCTIVE_NAMES, MU)), Class::Leftover);
+        // ids 6 and up are reserved, as unknown Susz sections: skipped
         // without must-understand, declined with it, whatever the id
-        for id in [5, 9, 0x8000, 0xffff] {
+        for id in [6, 9, 0x8000, 0xffff] {
             assert_eq!(Kompot::read(&plus(id, 0)).unwrap(), sample());
             let e = Kompot::read(&plus(id, MU)).unwrap_err();
             assert_eq!(e.class, Class::MustUnderstand);

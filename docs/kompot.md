@@ -134,7 +134,17 @@ including id 0), and MUST satisfy decls ≤ consts < names.
 | 2 | PRODUCER | yes | yes | which build (section 3) |
 | 3 | OUTCOMES | yes | yes | per declaration: its outcome (section 4) |
 | 4 | TRACES | yes | yes | what each declaration read (section 6) |
-| 5.. | reserved | | | as unknown Susz sections |
+| 5 | INDUCTIVE_NAMES | yes | new writers, including `carry` | empty |
+| 6.. | reserved | | | as unknown Susz sections |
+
+Since 2026-12-22 a writer MUST include INDUCTIVE_NAMES. It requires the
+binder rule of section 5. A reader accepts older files without this
+marker and applies the same rule to them. Extra bytes in the marker
+are a `leftover` error. The 24-byte entry makes an older `carry` decline
+even when neither Susz file contains a nondependent let. Otherwise
+such a tool could carry a verdict by this very build across a change
+of binder name in a nested occurrence. The build check alone would
+then pass.
 
 There are no private sections: what one kernel learns that another could
 not check is not worth a format (section 10).
