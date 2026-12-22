@@ -213,6 +213,7 @@ pub fn parse_parallel(path: &str, threads: usize) -> R<Option<Pk>> {
     pk.cols.x = Vec::with_capacity(ws.iter().map(|w| w.cols.x.len()).sum());
     let mut decls = 0u32;
     for w in ws.iter_mut() {
+        pk.byte_arrays |= w.byte_arrays;
         stream.extend_from_slice(&w.stream);
         super::give_back(std::mem::take(&mut w.stream));
         dmeta.extend_from_slice(&w.dmeta);

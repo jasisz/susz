@@ -1215,7 +1215,7 @@ fn implied_references_of_a_string_literal() {
     );
     let (p, keys) = keys_of(&s);
     let w = p.decl_of(p.lookup(&parts::name_hash(&dn("w"))).unwrap());
-    assert_eq!(keys.implied[w as usize], 0b11_1111_1111);
+    assert_eq!(keys.implied[w as usize], 0b111_1100_0011_1111_1111);
     let k = untraced_for(&s);
     let s2 = pack(
         &[
@@ -1436,7 +1436,7 @@ fn a_held_string_of_list_implies_the_string_names() {
     let s = mk(false);
     let (p, keys) = keys_of(&s);
     let w = p.decl_of(p.lookup(&parts::name_hash(&dn("w"))).unwrap());
-    assert_eq!(keys.implied[w as usize], 0b11_1111_1111);
+    assert_eq!(keys.implied[w as usize], 0b111_1100_0011_1111_1111);
     let k = untraced_for(&s);
     assert_eq!(carried_of(&s, &k, &s, &["w"]).0, vec!["w"]);
     assert!(carried_of(&s, &k, &mk(true), &["w"]).0.is_empty());
@@ -1516,6 +1516,9 @@ fn the_absent_side_of_the_table() {
         "List.cons",
         "Char",
         "Nat",
+        "ByteArray",
+        "Array.mk",
+        "UInt8.ofNat",
     ] {
         assert!(
             carried_of(&s, &k, &st(vec![D::Axiom(n, E::Sort(1))]), &["w"])

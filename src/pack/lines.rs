@@ -739,6 +739,24 @@ impl Reader {
             pk.bvar(i, k)?;
             return Ok(Some(q + 2));
         }
+        // LeanExport writes byteArrayVal before ie. Escapes go through JSON.
+        const BYTES: &[u8; 17] = b"{\"byteArrayVal\":\"";
+        if lit(b, p, BYTES) {
+            let Some((s, e)) = plain_str(b, p + BYTES.len()) else {
+                return Ok(None);
+            };
+            if !lit(b, e, b"\",\"ie\":") {
+                return Ok(None);
+            }
+            let Some((i, q)) = num(b, e + 7) else {
+                return Ok(None);
+            };
+            if !lit(b, q, b"}\n") {
+                return Ok(None);
+            }
+            pk.byte_array_hex(i, &b[s..e])?;
+            return Ok(Some(q + 2));
+        }
         if at(b, p) == b'\n' {
             return Ok(Some(p + 1));
         }

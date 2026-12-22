@@ -619,6 +619,9 @@ pub fn write<W: Write>(pk: Pk, w: &mut W, threads: usize) -> R<Stats> {
     if unrefl {
         dir.push((format::SEC_NOREFL, format::MUST_UNDERSTAND, moff, 0));
     }
+    if pk.byte_arrays {
+        dir.push((format::SEC_BYTE_ARRAY, format::MUST_UNDERSTAND, moff, 0));
+    }
     dir.push((format::SEC_MAIN, format::MUST_UNDERSTAND, moff, mlen));
     let poff = sink.total;
     let plen = proofs.len() as u64;
@@ -1552,7 +1555,7 @@ fn rec_end(xb: &[u8], off: usize) -> usize {
                 rv(xb, &mut q);
             }
         }
-        14 | 15 => {
+        14 | 15 | format::T_BYTE_ARRAY => {
             let l = rv(xb, &mut q) as usize;
             q += l;
         }
@@ -1631,7 +1634,7 @@ fn owned_other(
                 wv(buf, er(c));
             }
         }
-        14 | 15 => {
+        14 | 15 | format::T_BYTE_ARRAY => {
             buf.pop();
             let end = rec_end(xb, off);
             buf.extend_from_slice(&xb[off..end]);

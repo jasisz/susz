@@ -111,6 +111,15 @@ fn expr_line(out: &mut String, ie: u64, e: &Expr, r: &dyn Fn(&Ref) -> u64) {
             jstr(out, s.as_bytes());
             out.push('}');
         }
+        Expr::ByteArray(bytes) => {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            out.push_str("{\"byteArrayVal\":\"");
+            for &b in *bytes {
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 15) as usize] as char);
+            }
+            let _ = write!(out, "\",\"ie\":{ie}}}");
+        }
         Expr::Proj(n, i, x) => {
             let _ = write!(
                 out,

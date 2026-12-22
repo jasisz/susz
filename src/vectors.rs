@@ -12,8 +12,8 @@ use crate::asm::{assemble, Assembled};
 use crate::format;
 use crate::read::{self, Class, Outcome, Place};
 
-/// The base vector: names, levels, every expression kind, every
-/// declaration kind, a proof block naming frontier items of each kind, a
+/// The base vector: names, levels, the original expression and
+/// declaration kinds, a proof block naming frontier items of each kind, a
 /// declaration after the theorem, INDEX and SOURCE. Its declarations
 /// type-check in a real Lean kernel: `Ind` is a one-field structure with the
 /// recursor Lean derives, `Eq` is there for the quotient package, and both
@@ -413,6 +413,15 @@ pub fn all() -> Vec<Vector> {
         Want::Accept,
     );
 
+    let bytes = MINIMAL
+        .replace("section MAIN", "section BYTEARRAY\nsection MAIN")
+        .replace("counts 2 1 1 1", "20 0\n20 3 x:00ff00\ncounts 2 1 3 1");
+    add(
+        "byte-array",
+        header_note(&bytes, "empty and non-UTF-8 byte arrays after the axiom."),
+        Want::Accept,
+    );
+
     // decline
     let m =
         |base: &str, note: &str, pairs: &[(&str, &str)]| header_note(&mutate(base, pairs), note);
@@ -602,7 +611,7 @@ pub fn all() -> Vec<Vector> {
         r("enum-safety", "safety 3.", "@d1 18 1 2 0 2 1 2 1 0 1 2", "! @d1 18 1 2 0 2 1 2 1 3 1 2", Enum),
         r("enum-quot-kind", "quotient kind 4.", "@d4 18 4 12 1 4 1 0", "! @d4 18 4 12 1 4 1 4", Enum),
         r("enum-frontier-kind", "frontier kind 3.", "19 0 1                  # frontier name 0", "! 19 3 1                # frontier name 0", Enum),
-        r("tag-unknown", "an unknown tag in MAIN.", "7 0                     # expr 4", "! 20 0                  # expr 4", Tag),
+        r("tag-unknown", "an unknown tag in MAIN.", "7 0                     # expr 4", "! 21 0                  # expr 4", Tag),
         r("tag-0", "tag 0 in MAIN.", "7 0                     # expr 4", "! 0 0                   # expr 4", Tag),
         r("tag-17", "tag 17 (mdata, retired) in MAIN.", "7 0                     # expr 4", "! 17 1                  # expr 4", Tag),
         r("block-tag-19", "a frontier entry in a block.", "7 0                     # t3", "! 19 2 1                # t3", Tag),
@@ -798,6 +807,33 @@ pub fn all() -> Vec<Vector> {
             "NOREFL holds a byte.",
         ),
         Want::Reject(FlagsSection, Entry(1, 16)),
+    );
+    add(
+        "byte-array-without-section",
+        m(
+            &bytes,
+            "a byte array without BYTEARRAY.",
+            &[("section BYTEARRAY\n", ""), ("20 0", "! 20 0")],
+        ),
+        Want::Reject(Tag, Marked),
+    );
+    add(
+        "byte-array-section-not-empty",
+        m(
+            &bytes,
+            "BYTEARRAY holds a byte.",
+            &[("section BYTEARRAY", "section BYTEARRAY\nx:00")],
+        ),
+        Want::Reject(FlagsSection, Entry(0, 16)),
+    );
+    add(
+        "byte-array-truncated",
+        m(
+            &bytes,
+            "a byte array runs past MAIN.",
+            &[("20 3 x:00ff00", "! 20 4 x:00ff00")],
+        ),
+        Want::Reject(Truncated, Marked),
     );
     add(
         "proofs-without-blocks",

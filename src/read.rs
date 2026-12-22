@@ -89,8 +89,8 @@ pub enum Class {
     /// FLAGS or NOREFL and the inductive blocks disagree: a flagged block
     /// (kind 7 or 8) without FLAGS, a kind-5 declaration with FLAGS, FLAGS
     /// without a flagged one; a kind-8 declaration without NOREFL, a kind-5
-    /// or kind-7 one with NOREFL, NOREFL without a kind-8 one; or either
-    /// section not empty.
+    /// or kind-7 one with NOREFL, NOREFL without a kind-8 one. Also a
+    /// non-empty FLAGS, NOREFL or BYTEARRAY section.
     FlagsSection,
     /// Bytes left over at the end of a Kompot section.
     Leftover,
@@ -494,16 +494,20 @@ pub(crate) fn frame(bytes: &[u8], fr: &Framing) -> Result<([u32; 4], Vec<Section
     }
     for (i, s) in sections.iter().enumerate() {
         if (fr.known_flags)(s.id).is_none() && s.flags & format::MUST_UNDERSTAND != 0 {
-            return Err(Failure::new(
-                Class::MustUnderstand,
-                Place::Directory,
-                ts + 20 + format::ENTRY_LEN * i as u64,
-                i as u64 + 1,
-                format!("needs section {}", s.id),
-            ));
+            return Err(needs_section(ts, i, s.id));
         }
     }
     Ok((counts, sections, ts))
+}
+
+fn needs_section(trailer: u64, i: usize, id: u16) -> Failure {
+    Failure::new(
+        Class::MustUnderstand,
+        Place::Directory,
+        trailer + 20 + format::ENTRY_LEN * i as u64,
+        i as u64 + 1,
+        format!("needs section {id}"),
+    )
 }
 
 impl<'a> File<'a> {
@@ -512,7 +516,11 @@ impl<'a> File<'a> {
     pub fn open(bytes: &'a [u8]) -> Result<File<'a>, Failure> {
         let (counts, sections, ts) = frame(bytes, &SUSZ_FRAMING)?;
         for (i, s) in sections.iter().enumerate() {
-            if (s.id == format::SEC_FLAGS || s.id == format::SEC_NOREFL) && s.length != 0 {
+            if matches!(
+                s.id,
+                format::SEC_FLAGS | format::SEC_NOREFL | format::SEC_BYTE_ARRAY
+            ) && s.length != 0
+            {
                 return Err(Failure::new(
                     Class::FlagsSection,
                     Place::Directory,
@@ -582,7 +590,11 @@ impl<'a> File<'a> {
             counts: self.counts,
             trailer: self.trailer,
             proofs,
-            st: State::new(self.counts, s.length),
+            st: State::new(
+                self.counts,
+                s.length,
+                self.section(format::SEC_BYTE_ARRAY).is_some(),
+            ),
         }
     }
 }
@@ -678,6 +690,8 @@ pub enum Expr<'a> {
     /// Minimal little-endian bytes.
     Nat(&'a [u8]),
     Str(&'a str),
+    /// A ByteArray literal, borrowed directly from MAIN or its proof block.
+    ByteArray(&'a [u8]),
     Proj(u32, u64, Ref),
 }
 
@@ -888,10 +902,11 @@ pub struct State {
     /// Every proof block, in declaration order.
     pub blocks: Vec<BlockRef>,
     proofs_used: u64,
+    byte_arrays: bool,
 }
 
 impl State {
-    fn new(counts: [u32; 4], main_len: u64) -> State {
+    fn new(counts: [u32; 4], main_len: u64, byte_arrays: bool) -> State {
         // counts are hints: never reserve more than the bytes can hold
         let cap = |c: u32, per: u64| (c as u64).min(main_len / per) as usize;
         let mut name_canon = Vec::with_capacity(cap(counts[0], 3));
@@ -908,7 +923,14 @@ impl State {
             listed: [Vec::new(), Vec::new(), Vec::new()],
             blocks: Vec::new(),
             proofs_used: 0,
+            byte_arrays,
         }
+    }
+    fn byte_array<'a>(&self, c: &mut Cur<'a>) -> Result<Expr<'a>, E> {
+        if !self.byte_arrays {
+            return Err((Class::Tag, "byteArrayVal without BYTEARRAY".into()));
+        }
+        Ok(Expr::ByteArray(c.bytes()?))
     }
     /// The dotted form of name `id`, for messages.
     pub fn name_display(&self, bytes: &[u8], id: u32) -> String {
@@ -1368,7 +1390,7 @@ impl<'a> Main<'a> {
         Ok((id, level))
     }
 
-    /// An expression record after its tag (7 to 16).
+    /// An expression record after its tag (7 to 16 or 20).
     #[inline(always)]
     fn expr_rec(&mut self, tag: u8, c: &mut Cur<'a>) -> Result<(u32, Expr<'a>), E> {
         let expr = match tag {
@@ -1407,6 +1429,7 @@ impl<'a> Main<'a> {
             }
             14 => Expr::Nat(c.nat()?),
             15 => Expr::Str(c.string()?),
+            format::T_BYTE_ARRAY => self.st.byte_array(c)?,
             _ => {
                 let n = self.name_id(c.v()?)?;
                 let i = c.v()?;
@@ -1483,7 +1506,7 @@ impl<'a> Main<'a> {
                 let (id, level) = self.level_rec(tag, c)?;
                 Ok(Event::Level { id, level })
             }
-            7..=16 => {
+            7..=16 | format::T_BYTE_ARRAY => {
                 let (id, expr) = self.expr_rec(tag, c)?;
                 Ok(Event::Expr { id, expr })
             }
@@ -1874,6 +1897,7 @@ pub fn main_expr_at(bytes: &[u8], off: u64, id: u32) -> Expr<'_> {
         }
         14 => Expr::Nat(c.nat().expect(OK)),
         15 => Expr::Str(c.string().expect(OK)),
+        format::T_BYTE_ARRAY => Expr::ByteArray(c.bytes().expect(OK)),
         16 => {
             let n = v(c) as u32;
             let i = v(c);
@@ -2047,6 +2071,7 @@ impl<'a> Block<'a> {
             }
             14 => Expr::Nat(c.nat()?),
             15 => Expr::Str(c.string()?),
+            format::T_BYTE_ARRAY => self.st.byte_array(c)?,
             16 => {
                 let n = self.fname(c.v()?)?;
                 self.placed(n)?;
@@ -2116,9 +2141,15 @@ impl<'a> Iterator for Block<'a> {
 /// What a caller does with the records of a single-pass [`decode`]. Every
 /// method is called only after its record passed every check up to that
 /// point, so the caller does not need to check anything the format promises.
-/// The defaults do nothing. An error from the caller stops the pass.
+/// Record callbacks default to doing nothing. An error stops the pass.
 pub trait Visit<'a> {
     type Error;
+    /// Opt in only when the visitor handles [`Expr::ByteArray`] in MAIN
+    /// and in proofs, including deferred ones. By default [`decode`]
+    /// declines a file announcing BYTEARRAY before the first callback.
+    fn supports_byte_arrays(&self) -> bool {
+        false
+    }
     /// A name record (`id` from 1; 0 is the anonymous name).
     fn name(&mut self, id: u32, prefix: u32, part: Component<'a>) -> Result<(), Self::Error> {
         let _ = (id, prefix, part);
@@ -2195,8 +2226,10 @@ impl Failure {
 /// visitor in file order, and each proof block the visitor opens is decoded
 /// at its theorem's record, before the declaration itself.
 ///
-/// The reported failure is the one [`verify`] reports (spec section 8): a
-/// structural error in MAIN, the trailer counts or the PROOFS fill comes
+/// A visitor without [`Visit::supports_byte_arrays`] declines BYTEARRAY
+/// at the directory. For supported files, failure order follows [`verify`]
+/// (spec section 8). A structural error in MAIN, the trailer counts or the
+/// PROOFS fill comes
 /// before any error inside a block. So after an error inside a block the
 /// pass stops calling the visitor, but still checks the rest of MAIN, and
 /// reports the block's error only if MAIN has none. A visitor that stopped
@@ -2209,6 +2242,7 @@ impl Failure {
 ///
 /// impl<'a> Visit<'a> for Count {
 ///     type Error = ();
+///     fn supports_byte_arrays(&self) -> bool { true }
 ///     fn expr(&mut self, _id: u32, _e: &Expr<'a>) -> Result<(), ()> {
 ///         self.0 += 1;
 ///         Ok(())
@@ -2231,6 +2265,19 @@ impl Failure {
 /// # }
 /// ```
 pub fn decode<'a, V: Visit<'a>>(file: &File<'a>, v: &mut V) -> Result<Decoded, Stop<V::Error>> {
+    if let Some(i) = file
+        .sections
+        .iter()
+        .position(|s| s.id == format::SEC_BYTE_ARRAY)
+    {
+        if !v.supports_byte_arrays() {
+            return Err(Stop::File(needs_section(
+                file.trailer,
+                i,
+                format::SEC_BYTE_ARRAY,
+            )));
+        }
+    }
     file.main().run(v)
 }
 
@@ -2282,7 +2329,7 @@ impl<'a> Main<'a> {
     ) -> Result<Result<(), Stop<V::Error>>, E> {
         let tag = c.byte()?;
         let r = match tag {
-            7..=16 => {
+            7..=16 | format::T_BYTE_ARRAY => {
                 let (id, expr) = self.expr_rec(tag, c)?;
                 if !live {
                     return Ok(Ok(()));
@@ -2712,6 +2759,9 @@ pub fn verify(bytes: &[u8]) -> Outcome {
     struct Check;
     impl Visit<'_> for Check {
         type Error = std::convert::Infallible;
+        fn supports_byte_arrays(&self) -> bool {
+            true
+        }
     }
     let f = match File::open(bytes) {
         Ok(f) => f,
@@ -2766,6 +2816,23 @@ mod tests {
     use super::*;
     use crate::vectors::{build, Vector, Want, BASE};
 
+    #[test]
+    fn reader_knowing_only_sections_1_to_7_declines_byte_arrays() {
+        let old = Framing {
+            known_flags: |id| match id {
+                1 | 2 | 6 | 7 => Some(1),
+                3..=5 => Some(0),
+                _ => None,
+            },
+            ..SUSZ_FRAMING
+        };
+        let bytes = include_bytes!("../tests/vectors/accept/byte-array.susz");
+        let err = frame(bytes, &old).unwrap_err();
+        assert_eq!(err.class, Class::MustUnderstand);
+        assert_eq!(err.place, Place::Directory);
+        assert!(matches!(err.outcome(), Outcome::Declined(_)));
+        frame(include_bytes!("../tests/vectors/accept/norefl.susz"), &old).unwrap();
+    }
     #[test]
     fn application_pair_matches_checked_varints() {
         // Every possible pattern of continuation bits, including a

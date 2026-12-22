@@ -447,7 +447,8 @@ D carries **by its trace** iff all of these hold:
    D' in S'.
 7. S and S' agree on everything outside the declarations' records that
    can change a verdict: major 0 requires both to have FLAGS or neither,
-   and both NOREFL or neither.
+   and both NOREFL or neither. BYTEARRAY permits an expression tag whose
+   meaning is fixed by the record itself. It selects no kernel rules.
 
 Else D carries **by its static key** iff all of these hold:
 
@@ -518,17 +519,24 @@ declares it.
 **Implied references.** A kernel makes up some names itself: they are not
 taken from a term it holds. Each such name is an implied reference of the
 declaration whose records hold the term that makes the kernel make it up,
-the **trigger**. The table is the union over Gruszka and Pestka:
+the **trigger**. The table covers Gruszka and Pestka and the literal
+projections of Lean 4.38 (Susz A.9).
 
 | trigger in the records | implied names |
 | --- | --- |
 | a Nat literal | `Nat`, `Nat.zero`, `Nat.succ` |
-| a String literal | `String`, `String.ofList`, `List`, `List.nil`, `List.cons`, `Char`, `Char.ofNat`, and the Nat literal's |
+| a String literal | `String`, `String.ofList`, `Char`, `Char.ofNat` and the ByteArray literal's |
 | a constant named `Nat.add`, `Nat.sub`, `Nat.mul`, `Nat.div`, `Nat.mod`, `Nat.gcd`, `Nat.land`, `Nat.lor`, `Nat.xor`, `Nat.shiftLeft`, `Nat.shiftRight` or `Nat.pow` | the Nat literal's |
 | a constant named `Nat.beq` or `Nat.ble` | `Bool`, `Bool.true`, `Bool.false`, and the Nat literal's |
 | a quotient declaration | `Eq` |
 | a constant named `Nat.zero` or `Nat.succ` | the Nat literal's |
 | a constant named `String.ofList` | the String literal's |
+| a ByteArray literal | `ByteArray`, `Array`, `Array.mk`, `UInt8`, `UInt8.ofNat`, `List`, `List.nil`, `List.cons` and the Nat literal's |
+
+Lean 4.38 can project a String literal to a ByteArray literal without
+an explicit byte array in the file. The String row covers both this
+projection and earlier kernels' expansions. The new row and the expanded
+String set change the static key tag. Susz stores none of these keys.
 
 Names a kernel compares only with names of terms it holds have no entry:
 `eagerReduce`, `Quot`, `Quot.mk`, `Quot.lift`, `Quot.ind`, `dontcare`, the
@@ -573,7 +581,8 @@ file order:
   only, of the records of its sig names), in the order of the table's
   names (`Nat`, `Nat.zero`, `Nat.succ`, `String`, `String.ofList`, `List`,
   `List.nil`, `List.cons`, `Char`, `Char.ofNat`, `Bool`, `Bool.true`,
-  `Bool.false`, `Eq`); each its index and either ABSENT, when the file
+  `Bool.false`, `Eq`, `ByteArray`, `Array`, `Array.mk`, `UInt8`, `UInt8.ofNat`),
+  each its index and either ABSENT, when the file
   declares it nowhere, SELF, when D declares it (the Nat block names
   `Nat.zero`: own(D) covers it), or the key of the declaration that
   declares it (its sig key for an opaque).

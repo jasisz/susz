@@ -429,6 +429,8 @@ pub struct Pk {
     // the header's format.version is 3.2.x: every inductive type must carry
     // its flags
     pub needs_flags: bool,
+    // At least one byte array literal, wherever the writer places it.
+    pub byte_arrays: bool,
     // parsing a range on a worker: no owners or canonical names made here
     pub worker: bool,
     pub fl: bool,
@@ -485,6 +487,7 @@ impl Pk {
             wide: Wide::default(),
             meta: Vec::new(),
             needs_flags: false,
+            byte_arrays: false,
             worker: false,
             fl: false,
             dmeta: Vec::new(),
@@ -746,8 +749,21 @@ impl Pk {
         self.new_leaf(ie)
     }
     pub fn strv(&mut self, ie: u64, s: &[u8]) -> R<()> {
+        self.literal(ie, crate::format::T_STR, s)
+    }
+    pub fn byte_array_hex(&mut self, ie: u64, hex: &[u8]) -> R<()> {
+        let bytes = crate::format::byte_array_from_hex(hex)
+            .ok_or_else(|| inv!("byteArrayVal expects pairs of lowercase hex digits"))?;
+        self.byte_array(ie, &bytes)
+    }
+    pub fn byte_array(&mut self, ie: u64, bytes: &[u8]) -> R<()> {
+        self.literal(ie, crate::format::T_BYTE_ARRAY, bytes)?;
+        self.byte_arrays = true;
+        Ok(())
+    }
+    fn literal(&mut self, ie: u64, tag: u8, s: &[u8]) -> R<()> {
         self.xstart(ie)?;
-        self.xbuf.push(15);
+        self.xbuf.push(tag);
         wv(&mut self.xbuf, s.len() as u64);
         self.xbuf.extend_from_slice(s);
         self.new_leaf(ie)
@@ -1271,6 +1287,9 @@ impl Pk {
         if json::has(fs, "strVal") {
             let s = json::text(fs, "strVal")?.to_vec();
             return self.strv(ie, &s);
+        }
+        if json::has(fs, "byteArrayVal") {
+            return self.byte_array_hex(ie, json::text(fs, "byteArrayVal")?);
         }
         if json::has(fs, "proj") {
             let o = json::obj(fs, "proj")?;

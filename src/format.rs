@@ -24,6 +24,8 @@ pub const SEC_FLAGS: u16 = 6;
 /// declarations): empty, must-understand, present iff some kind-8
 /// declaration exists.
 pub const SEC_NOREFL: u16 = 7;
+/// Empty must-understand section enabling byte array literals in MAIN and PROOFS.
+pub const SEC_BYTE_ARRAY: u16 = 8;
 
 /// Directory flag bit 0.
 pub const MUST_UNDERSTAND: u16 = 1;
@@ -31,7 +33,7 @@ pub const MUST_UNDERSTAND: u16 = 1;
 /// The flags a known section id must carry, `None` for an unknown id.
 pub fn known_flags(id: u16) -> Option<u16> {
     match id {
-        SEC_MAIN | SEC_PROOFS | SEC_FLAGS | SEC_NOREFL => Some(MUST_UNDERSTAND),
+        SEC_MAIN | SEC_PROOFS | SEC_FLAGS | SEC_NOREFL | SEC_BYTE_ARRAY => Some(MUST_UNDERSTAND),
         SEC_SOURCE | SEC_PAD | SEC_INDEX => Some(0),
         _ => None,
     }
@@ -47,6 +49,7 @@ pub fn section_name(id: u16) -> String {
         SEC_INDEX => "INDEX".into(),
         SEC_FLAGS => "FLAGS".into(),
         SEC_NOREFL => "NOREFL".into(),
+        SEC_BYTE_ARRAY => "BYTEARRAY".into(),
         n => format!("section {n}"),
     }
 }
@@ -132,6 +135,26 @@ pub const T_STR: u8 = 15;
 pub const T_PROJ: u8 = 16;
 pub const T_DECL: u8 = 18;
 pub const T_FRONTIER: u8 = 19;
+pub const T_BYTE_ARRAY: u8 = 20;
+
+/// Decode the unescaped JSON string of a byteArrayVal (spec 9.2).
+pub(crate) fn byte_array_from_hex(s: &[u8]) -> Option<Vec<u8>> {
+    fn digit(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    }
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(s.len() / 2);
+    for pair in s.chunks_exact(2) {
+        bytes.push((digit(pair[0])? << 4) | digit(pair[1])?);
+    }
+    Some(bytes)
+}
 
 /// Appends the minimal LEB128 form of `v`.
 #[inline]

@@ -903,8 +903,8 @@ pub struct Named {
     /// Per declaration, its kind byte ([`read::Decl::kind`]).
     pub kinds: Vec<u8>,
     /// Per declaration, the literals in its records: [`LIT_NAT_SIG`],
-    /// [`LIT_STR_SIG`] (sig names' records), [`LIT_NAT_VAL`],
-    /// [`LIT_STR_VAL`] (value, proof block).
+    /// [`LIT_STR_SIG`], [`LIT_BYTE_ARRAY_SIG`] (sig names' records),
+    /// [`LIT_NAT_VAL`], [`LIT_STR_VAL`], [`LIT_BYTE_ARRAY_VAL`] (value, proof block).
     pub lits: Vec<u8>,
 }
 
@@ -916,6 +916,10 @@ pub const LIT_STR_SIG: u8 = 2;
 pub const LIT_NAT_VAL: u8 = 4;
 /// [`Named::lits`]: a String literal in the value (or proof block).
 pub const LIT_STR_VAL: u8 = 8;
+/// [`Named::lits`]: a ByteArray literal in the records of the sig names.
+pub const LIT_BYTE_ARRAY_SIG: u8 = 16;
+/// [`Named::lits`]: a ByteArray literal in the value (or proof block).
+pub const LIT_BYTE_ARRAY_VAL: u8 = LIT_BYTE_ARRAY_SIG << 2;
 
 /// What a walk of terms has met already ([`Terms::walk`]).
 pub trait Seen {
@@ -988,7 +992,7 @@ impl std::hash::BuildHasher for BuildFx {
 
 /// The names and literals of proof block `b`'s records: `name` gets the
 /// name id of every constant and projection, `main` every MAIN expression
-/// a record refers to. Returns [`LIT_NAT_SIG`] and [`LIT_STR_SIG`] bits.
+/// a record refers to. Returns the unshifted literal bits of [`Terms::walk`].
 pub fn block_refs(
     bytes: &[u8],
     st: &read::State,
@@ -1021,6 +1025,7 @@ pub fn block_refs(
             }
             Expr::Nat(_) => lit |= LIT_NAT_SIG,
             Expr::Str(_) => lit |= LIT_STR_SIG,
+            Expr::ByteArray(_) => lit |= LIT_BYTE_ARRAY_SIG,
             _ => {}
         }
     }
@@ -1043,7 +1048,8 @@ pub fn declaring(bytes: &[u8], st: &read::State, name: &[&str]) -> Option<u32> {
 pub struct Terms<'b> {
     bytes: &'b [u8],
     st: read::State,
-    // per MAIN expression: its name (or NO), then up to three children
+    // Per MAIN expression: its name (or NO), then up to three children.
+    // A literal has no first child and keeps its bit in the last slot.
     ex: Vec<[u32; 4]>,
     // per declaration: sig roots, sig name fields, value roots (MAIN ids
     // and name ids, flat), and its proof block
@@ -1059,9 +1065,6 @@ pub struct Terms<'b> {
 }
 
 const NO: u32 = u32::MAX;
-// in `ex`'s name slot: a literal, not a name
-const NAT: u32 = u32::MAX - 1;
-const STR: u32 = u32::MAX - 2;
 
 impl<'b> Terms<'b> {
     /// Reads MAIN of `bytes` (one thread), with the reader's checks.
@@ -1089,8 +1092,9 @@ impl<'b> Terms<'b> {
                             [NO, r(a), r(b), NO]
                         }
                         Expr::Let(_, a, b, c) => [NO, r(a), r(b), r(c)],
-                        Expr::Nat(_) => [NAT, NO, NO, NO],
-                        Expr::Str(_) => [STR, NO, NO, NO],
+                        Expr::Nat(_) => [NO, NO, NO, LIT_NAT_SIG as u32],
+                        Expr::Str(_) => [NO, NO, NO, LIT_STR_SIG as u32],
+                        Expr::ByteArray(_) => [NO, NO, NO, LIT_BYTE_ARRAY_SIG as u32],
                         _ => [NO; 4],
                     });
                 }
@@ -1193,7 +1197,8 @@ impl<'b> Terms<'b> {
     /// declaration declares): of its sig (`value` false: the types, and
     /// an inductive's rules and name fields) or of its value (or proof
     /// block). Returns the literal bits of those records
-    /// ([`LIT_NAT_SIG`], [`LIT_STR_SIG`]; shift them by 2 for the value).
+    /// ([`LIT_NAT_SIG`], [`LIT_STR_SIG`], [`LIT_BYTE_ARRAY_SIG`], shifted
+    /// left by 2 by the caller for the value).
     pub fn walk(
         &self,
         d: u32,
@@ -1228,11 +1233,11 @@ impl<'b> Terms<'b> {
                 continue;
             }
             let [n, a, b, c] = self.ex[e as usize];
-            if n == NAT {
-                lit |= LIT_NAT_SIG;
-            } else if n == STR {
-                lit |= LIT_STR_SIG;
-            } else if n != NO {
+            if a == NO && c != NO {
+                lit |= c as u8;
+                continue;
+            }
+            if n != NO {
                 out.push(self.name_decl[n as usize]);
             }
             for x in [a, b, c] {

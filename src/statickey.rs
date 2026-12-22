@@ -15,8 +15,8 @@
 
 use crate::kompot::{name, Component};
 use crate::parts::{
-    self, by_levels_in, same_segment_of, Named, Parts, Slots, LIT_NAT_SIG, LIT_NAT_VAL, LIT_STR_SIG,
-    LIT_STR_VAL, UNDECLARED,
+    self, by_levels_in, same_segment_of, Named, Parts, Slots, LIT_BYTE_ARRAY_SIG, LIT_BYTE_ARRAY_VAL,
+    LIT_NAT_SIG, LIT_NAT_VAL, LIT_STR_SIG, LIT_STR_VAL, UNDECLARED,
 };
 use sha2::{Digest, Sha256};
 
@@ -39,6 +39,11 @@ pub const IMPLIED: &[&[&str]] = &[
     &["Bool", "true"],
     &["Bool", "false"],
     &["Eq"],
+    &["ByteArray"],
+    &["Array"],
+    &["Array", "mk"],
+    &["UInt8"],
+    &["UInt8", "ofNat"],
 ];
 
 /// The Nat operations both kernels compute on literals, giving a literal:
@@ -64,7 +69,11 @@ pub const NAT_OPS: &[&str] = &[
 pub const NAT_DECISIONS: &[&str] = &["beq", "ble"];
 
 const NAT_SET: u32 = 0b111;
-const STR_SET: u32 = 0b11_1111_1111;
+// Array.mk (List.cons (UInt8.ofNat n) ... List.nil) and its types.
+const BYTE_ARRAY_SET: u32 = NAT_SET | (0b111 << 5) | (0b1_1111 << 14);
+// Include both the earlier String.ofList expansion and Lean 4.38's
+// projection of field zero to a byte array literal.
+const STR_SET: u32 = 0b11_1111_1111 | BYTE_ARRAY_SET;
 const BOOL_SET: u32 = 0b1_1100_0000_0000;
 const EQ_SET: u32 = 0b10_0000_0000_0000;
 
@@ -96,6 +105,7 @@ pub const TRIGGERS: &[(&str, u32)] = &[
     ("a constant naming Nat.zero or Nat.succ", NAT_SET),
     // a held String.ofList is compared with a String literal
     ("a constant naming String.ofList", STR_SET),
+    ("a ByteArray literal", BYTE_ARRAY_SET),
 ];
 
 const T_NAT_LIT: usize = 0;
@@ -105,6 +115,7 @@ const T_NAT_DEC: usize = 3;
 const T_QUOT: usize = 4;
 const T_NAT_CTOR: usize = 5;
 const T_STR_CTOR: usize = 6;
+const T_BYTE_ARRAY_LIT: usize = 7;
 
 /// The names a kernel may look up or match by name (PRODUCER's `builtins`)
 /// for `carry` to use the static layer with its file (section 7.2): the
@@ -175,14 +186,17 @@ pub struct Named3 {
 pub fn implied_set(lits: u8, names: Named3, kind: u8, value: bool) -> u32 {
     let mut lit_nat = lits & LIT_NAT_SIG != 0;
     let mut lit_str = lits & LIT_STR_SIG != 0;
+    let mut lit_bytes = lits & LIT_BYTE_ARRAY_SIG != 0;
     if value {
         lit_nat |= lits & LIT_NAT_VAL != 0;
         lit_str |= lits & LIT_STR_VAL != 0;
+        lit_bytes |= lits & LIT_BYTE_ARRAY_VAL != 0;
     }
     let mut set = 0;
     for (i, on) in [
         (T_NAT_LIT, lit_nat),
         (T_STR_LIT, lit_str),
+        (T_BYTE_ARRAY_LIT, lit_bytes),
         (T_NAT_OP, names.nat_op),
         (T_NAT_DEC, names.nat_dec),
         (T_QUOT, kind == 4),

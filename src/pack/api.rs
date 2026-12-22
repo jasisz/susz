@@ -403,6 +403,12 @@ impl Packer {
         self.started()?;
         self.pk.strv(id, s.as_bytes())
     }
+    /// A ByteArray literal (byteArrayVal) given as raw bytes, including any
+    /// leading and trailing zeros.
+    pub fn byte_array_lit(&mut self, id: u64, bytes: &[u8]) -> R<()> {
+        self.started()?;
+        self.pk.byte_array(id, bytes)
+    }
     /// Expression `id` is field `idx` of `struct_`, a value of the structure
     /// named `type_name` (`"proj"`).
     pub fn proj(&mut self, id: u64, type_name: u64, idx: u64, struct_: u64) -> R<()> {

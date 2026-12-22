@@ -39,8 +39,8 @@ pub trait Source: Sync {
     /// types, an inductive's rules and name fields) or of its value (a
     /// definition's, theorem's or opaque's value, or proof block). Returns
     /// the literal bits of those records ([`parts::LIT_NAT_SIG`],
-    /// [`parts::LIT_STR_SIG`], unshifted). [`parts::Terms::walk`] is the
-    /// reference.
+    /// [`parts::LIT_STR_SIG`], [`parts::LIT_BYTE_ARRAY_SIG`], unshifted).
+    /// [`parts::Terms::walk`] is the reference.
     fn names(&self, d: u32, value: bool, out: &mut Vec<u32>) -> Result<u8, String>;
 }
 

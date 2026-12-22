@@ -9,9 +9,8 @@
 //! 2. Closure, on those tables: a declaration needs its expressions, its
 //!    mutual (`all`) and inductive companions, and the declarations of the
 //!    constants and projections in them, and of those in its proof block. A
-//!    quotient needs all four quotient declarations, a Nat literal `Nat`, a
-//!    string literal `String`, `Char`, `List` and their constructors
-//!    (spec A.9).
+//!    quotient needs all four quotient declarations. Literals need the
+//!    constants their type and expansion use (spec A.9).
 
 use crate::canon::{Part, ANON};
 use crate::read::{
@@ -134,7 +133,7 @@ pub(crate) fn expr_marks(e: &Expr, names: &mut Bits, levels: &mut Bits) {
         Expr::Lam(_, n, ..) | Expr::Pi(_, n, ..) | Expr::Let(n, ..) | Expr::Proj(n, ..) => {
             names.set(*n);
         }
-        Expr::BVar(_) | Expr::App(..) | Expr::Nat(_) | Expr::Str(_) => {}
+        Expr::BVar(_) | Expr::App(..) | Expr::Nat(_) | Expr::Str(_) | Expr::ByteArray(_) => {}
     }
 }
 
@@ -148,6 +147,7 @@ const K_CONST: u8 = 3; // a name
 const K_PROJ: u8 = 4; // a struct, b name
 const K_NAT: u8 = 5;
 const K_STR: u8 = 6;
+const K_BYTE_ARRAY: u8 = 7;
 
 const NAME_DEP: u64 = 1 << 32;
 
@@ -190,6 +190,9 @@ impl Scan {
 
 impl<'a> Visit<'a> for Scan {
     type Error = Infallible;
+    fn supports_byte_arrays(&self) -> bool {
+        true
+    }
     #[inline]
     fn expr(&mut self, id: u32, e: &Expr<'a>) -> Result<(), Infallible> {
         match e {
@@ -205,6 +208,7 @@ impl<'a> Visit<'a> for Scan {
             Expr::Proj(n, _, x) => self.push(K_PROJ, main_id(x), *n),
             Expr::Nat(_) => self.push(K_NAT, 0, 0),
             Expr::Str(_) => self.push(K_STR, 0, 0),
+            Expr::ByteArray(_) => self.push(K_BYTE_ARRAY, 0, 0),
             Expr::BVar(_) | Expr::Sort(_) => self.push(K_NONE, 0, 0),
         }
         Ok(())
@@ -240,9 +244,11 @@ struct Closure<'s> {
     estack: Vec<u32>,
     nat: bool,
     str: bool,
+    byte_array: bool,
     quot_done: bool,
     nat_done: bool,
     str_done: bool,
+    byte_array_done: bool,
     block_exprs: u64,
 }
 
@@ -311,6 +317,7 @@ impl<'s> Closure<'s> {
                     }
                     K_NAT => self.nat = true,
                     K_STR => self.str = true,
+                    K_BYTE_ARRAY => self.byte_array = true,
                     _ => {}
                 }
             }
@@ -326,6 +333,9 @@ impl<'s> Closure<'s> {
             }
             if self.str && !self.str_done {
                 self.str_done = true;
+                // Lean 4.38 projects a String literal to its UTF-8 bytes
+                // even when the export has no explicit byteArrayVal.
+                self.byte_array = true;
                 for p in [
                     &["String"][..],
                     &["String", "mk"],
@@ -333,6 +343,23 @@ impl<'s> Closure<'s> {
                     &["Char"],
                     &["Char", "ofNat"],
                     &["List"],
+                ] {
+                    self.need_named(p);
+                }
+                continue;
+            }
+            if self.byte_array && !self.byte_array_done {
+                self.byte_array_done = true;
+                self.nat = true;
+                for p in [
+                    &["ByteArray"][..],
+                    &["Array"],
+                    &["Array", "mk"],
+                    &["UInt8"],
+                    &["UInt8", "ofNat"],
+                    &["List"],
+                    &["List", "nil"],
+                    &["List", "cons"],
                 ] {
                     self.need_named(p);
                 }
@@ -403,6 +430,7 @@ impl<'s> Closure<'s> {
             }
             Expr::Nat(_) => self.nat = true,
             Expr::Str(_) => self.str = true,
+            Expr::ByteArray(_) => self.byte_array = true,
             Expr::BVar(_) | Expr::Sort(_) => {}
         }
     }
@@ -563,9 +591,11 @@ pub(crate) fn close(
         estack: Vec::new(),
         nat: false,
         str: false,
+        byte_array: false,
         quot_done: false,
         nat_done: false,
         str_done: false,
+        byte_array_done: false,
         block_exprs: 0,
     };
     let all = matches!(roots, Roots::All);

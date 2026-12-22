@@ -47,6 +47,8 @@ pub mod tag {
     pub const NAT: u8 = 0x27;
     pub const STR: u8 = 0x28;
     pub const PROJ: u8 = 0x29;
+    /// 0x2a..=0x2d are already used for kernel binders and NAT_LE.
+    pub const BYTE_ARRAY: u8 = 0x2e;
     pub const AXIOM: u8 = 0x40;
     pub const DEF: u8 = 0x41;
     pub const THM: u8 = 0x42;
@@ -332,6 +334,11 @@ impl Enc {
     }
     pub fn str_lit(&mut self, s: &[u8]) -> Node {
         put_bytes(self.start(tag::STR), s);
+        self.done()
+    }
+    /// A ByteArray literal, in raw bytes in both views and in parts.
+    pub fn byte_array_lit(&mut self, bytes: &[u8]) -> Node {
+        put_bytes(self.start(tag::BYTE_ARRAY), bytes);
         self.done()
     }
     pub fn proj(&mut self, n: &Node, idx: u64, x: &Node) -> Node {
@@ -1181,6 +1188,7 @@ pub(crate) fn susz_expr<N: Nodes + ?Sized, X: Nodes + ?Sized>(
         Expr::Nat(b) if enc.nat_le => enc.nat_le(b),
         Expr::Nat(b) => enc.nat(crate::format::nat_to_decimal(b).as_bytes()),
         Expr::Str(s) => enc.str_lit(s.as_bytes()),
+        Expr::ByteArray(b) => enc.byte_array_lit(b),
         Expr::Proj(n, i, x) => enc.proj(&nm.node(*n), *i, &r(x)),
     }
 }
@@ -1817,6 +1825,11 @@ impl Nd {
             b"strVal" => {
                 let s = p.string()?;
                 Line::Expr(self.enc.str_lit(&s), false)
+            }
+            b"byteArrayVal" => {
+                let bytes = crate::format::byte_array_from_hex(&p.string()?)
+                    .ok_or_else(|| inv("byteArrayVal expects pairs of lowercase hex digits"))?;
+                Line::Expr(self.enc.byte_array_lit(&bytes), false)
             }
             b"proj" => {
                 let mut keys = Keys::of(&["typeName", "idx", "struct"]);

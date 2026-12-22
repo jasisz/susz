@@ -1,8 +1,8 @@
 # Susz 1
 
 Version: Susz 1 (major 1), 2026-11-12; revised 2026-11-24 (flagged
-inductive blocks, Appendix C) and 2026-11-24 (blocks without
-`isReflexive`, Appendix D).
+inductive blocks, Appendix C), 2026-11-24 (blocks without
+`isReflexive`, Appendix D) and 2026-12-21 (byte array literals, Appendix E).
 
 Susz (`.susz`) is a binary form of a Lean 4 kernel export. It holds the
 records of a lean4export 3.1 or 3.2 ndjson file, with no text to parse. A proof that
@@ -16,7 +16,8 @@ MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 Sections 1 to 10 are normative. Section 11 describes the test vectors.
 Appendix A lists the choices we made and why. The text refers to them as A.1
 to A.15. Appendix B lists the changes from internal version 2. Appendix C
-lists the 2026-11-24 revision, Appendix D the second one of that day.
+lists the 2026-11-24 revision, Appendix D the second one of that day and
+Appendix E the 2026-12-21 revision.
 [`OPEN.md`](OPEN.md) tells which questions came up while implementing. Their
 answers are now part of the sections below.
 
@@ -155,7 +156,8 @@ end-magic = 5A 53 55 53                                           ; "ZSUS"
 | 5 | INDEX | no | no (readers take files without it; `susz pack` always writes it) | declaration index and name table (section 6a) |
 | 6 | FLAGS | yes | iff some kind-7 or kind-8 declaration exists (then no kind-5 one does) | none: the section MUST be empty (length 0) |
 | 7 | NOREFL | yes | iff some kind-8 declaration exists (then no kind-5 or kind-7 one does) | none: the section MUST be empty (length 0) |
-| 8..0x7FFF | reserved (część na kompot) | | | |
+| 8 | BYTEARRAY | yes | required for tag 20 in MAIN or any proof block | empty (length 0) |
+| 9..0x7FFF | reserved (część na kompot) | | | |
 | 0x8000..0xFFFF | private / experimental | | | never in canonical files |
 
 - A known id whose flags differ from the table is a structural error.
@@ -197,6 +199,12 @@ end-magic = 5A 53 55 53                                           ; "ZSUS"
   errors of the same class (section 8.1). A kind-8 block is flagged, so a
   file with NOREFL has FLAGS too, and every inductive block in it is
   kind 8.
+- BYTEARRAY enables byte array literals throughout the file. A reader
+  without this feature declines at the directory, even if the only use
+  is in a proof block. The section MUST be empty. Tag 20 without
+  BYTEARRAY is a structural error (class `tag`) at that record, before
+  reading its length. An unused BYTEARRAY is allowed in a noncanonical
+  file. Canonical packers MUST omit it when unused (section 9).
 
 ## 5. MAIN section
 
@@ -240,7 +248,12 @@ distance** `d`. It names the expression whose id is (next expression id) −
 | 17 | (reserved; was `mdata`, A.7) | |
 | 18 | declaration | kind: enum, fields per kind (5.2) |
 | 19 | frontier entry | kind: enum (0 name, 1 level, 2 expression), back: varint |
+| 20 | `byteArrayVal` | value: bytes (requires BYTEARRAY) |
 | other | | structural error |
+
+Tag 20 holds the octets in order. All byte sequences are valid, including
+the empty sequence, invalid UTF-8 and sequences ending in zero. The
+length is the byte count (section 3). The expression has no children.
 
 Binder: 0 default, 1 implicit, 2 strict implicit, 3 instance implicit.
 
@@ -360,8 +373,8 @@ The block of the first kind-6 declaration starts the section. Each next block
 starts where the one before ended. The blocks MUST fill the section exactly.
 A reader checks this from the MAIN section alone, before it decodes any
 block. A block MUST hold exactly `block-exprs` records, all of them
-expression records (tags 7-16), and MUST end right after the last one. Its
-last expression is the theorem's value.
+expression records (tags 7-16, also 20 with BYTEARRAY), and MUST end
+right after the last one. Its last expression is the theorem's value.
 
 Inside the block of theorem `T`:
 
@@ -451,8 +464,9 @@ declarations it checks. INDEX does not save it the following work.
   would need an offset per expression, about 4 bytes × 105 M on mathlib. That
   is out of scope.
 - **Dependencies.** Only the terms of declaration i show which constants it
-  uses. The declarations of those constants all come before i, so the same
-  prefix holds them. A subset checker admits them as stated. It may also
+  uses, including those implied by literals (A.9). INDEX has no dependency
+  list. A checker finds the earlier declarations in the same MAIN prefix.
+  A subset checker admits them as stated. It may also
   check them, at the cost of a full check of that prefix. Only a checker that
   unfolds theorem values needs the proof blocks of dependencies.
 
@@ -544,8 +558,9 @@ it finds.
    then a decline for an unknown must-understand section, the first one in
    directory order. So a file with a malformed directory is rejected, even
    if it also needs an unknown section.
-4. FLAGS's and NOREFL's lengths (they MUST be 0), at the entry's length
-   field, the first such entry in directory order. Then PAD's
+4. The lengths of FLAGS, NOREFL and BYTEARRAY (they MUST be 0), class
+   `flags-section` at the entry's length field, the first such entry in
+   directory order. Then PAD's
    all-zero rule, at the first non-zero byte.
 5. The MAIN records, in file order. Inside one record, the first broken
    field in byte order. A declared name is checked for being anonymous or
@@ -618,7 +633,9 @@ packers produce identical bytes.
 - Sections come in this order, in the body and in the directory alike:
   FLAGS (id 6, only when some kind-7 or kind-8 declaration exists; empty,
   so it starts at offset 16, where MAIN starts), NOREFL (id 7, only when
-  some kind-8 declaration exists; empty, at offset 16 too), MAIN (id 1), PROOFS (id 2, only when
+  some kind-8 declaration exists, empty, at offset 16 too), BYTEARRAY
+  (id 8, empty, at offset 16, if and only if tag 20 occurs anywhere in
+  MAIN or PROOFS), MAIN (id 1), PROOFS (id 2, only when
   some kind-6 declaration exists), INDEX (id 5), SOURCE (id 3). This is not
   id order.
 - An inductive block whose types carry the five flags in the export is
@@ -668,8 +685,9 @@ accepted dialect is fixed here.
 - Strings may hold raw control characters.
 - An object may end with a trailing comma. An array may not.
 - Every other line is one record with exactly the keys of its lean4export
-  3.1 kind. An object in `inductive.types` may also have the five keys of
-  3.2, `isImpredicative`, `isK`, `hasProjections`, `hasEta` and
+  3.1 kind or the byte array kind below. An object in `inductive.types`
+  may also have the five keys of 3.2, `isImpredicative`, `isK`,
+  `hasProjections`, `hasEta` and
   `hasLargeElim` (booleans): all five or none. If one inductive type of the
   export carries them, every one MUST.
 - Flags are read where they are, not by the version: a 3.1.x export whose
@@ -681,6 +699,12 @@ accepted dialect is fixed here.
   `isReflexive`, as Lean's exports do since lean4#16595 (under either
   version). If one inductive type of the export leaves it out, every one
   MUST. A type without the flags MUST carry it, as before.
+- A byte array expression has keys `ie` and `byteArrayVal`, in either
+  order, under either supported version. The latter MUST be a JSON string.
+  After JSON unescaping it MUST match `([0-9a-f]{2})*` in full. Each pair
+  gives one byte, high digit first. The empty string is valid.
+  `"\u0061b"` denotes byte `ab`. Uppercase digits, odd lengths, prefixes
+  such as `0x`, whitespace and non-string values are invalid exports (exit 1).
 
 A packer refuses an input in one of two classes. The `susz` tool exits with
 1 or 2.
@@ -755,6 +779,7 @@ field is one of:
 | `0x27` | `natVal` | value: bytes, the canonical decimal |
 | `0x28` | `strVal` | value: bytes (UTF-8) |
 | `0x29` | `proj` | struct: h, field: u64, expr: h |
+| `0x2e` | `byteArrayVal` | value: bytes (decoded octets) |
 
 Binder: 0 default, 1 implicit, 2 strict implicit, 3 instance implicit, as in
 section 5.1 (ndjson `default`, `implicit`, `strictImplicit`,
@@ -897,8 +922,9 @@ orders).
   flags at all), and the quotient kind: a kernel either checks them or
   acts on them.
 - The order of the declarations: a kernel checks them in that order.
-- Nat and String literals as written: a literal is not unfolded to
-  constructors.
+- Nat, String and ByteArray literals as values of their respective kinds.
+  Neither digest unfolds a literal to constructors. Tag `0x2e` and its
+  `u64` byte count and raw bytes are the same in both views.
 
 What section 9.1 drops (`mdata`, `letE.nondep`) is left out of both
 digests.
@@ -946,7 +972,8 @@ Canonical packers MUST agree byte for byte on every corpus file.
 - **Accept:** minimal file (one axiom); MAIN-only file (no PROOFS); file with
   blocks; a block naming frontier items of each kind; varint edge values (0,
   127, 128, 2^63, 2^64−1); `nat` 0, 255, 256, 2^64, 2^200; strings with NUL
-  and 4-byte UTF-8; unknown informational section; PAD; a flagged inductive
+  and 4-byte UTF-8; empty and non-UTF-8 byte arrays with BYTEARRAY;
+  unknown informational section; PAD; a flagged inductive
   block with FLAGS; flagged blocks without `isReflexive` with FLAGS and
   NOREFL. The declarations in
   every accept vector are valid Lean, so a full checker accepts them and
@@ -967,7 +994,8 @@ Canonical packers MUST agree byte for byte on every corpus file.
   FLAGS; a kind-5 record with FLAGS; FLAGS without a kind-7 record; FLAGS
   not empty; a flag byte 2; a kind-8 record without NOREFL; a kind-8
   record without FLAGS; a kind-7 record with NOREFL; NOREFL without a
-  kind-8 record; NOREFL not empty;
+  kind-8 record; NOREFL not empty; tag 20 without BYTEARRAY, non-empty
+  BYTEARRAY, truncated byte array;
   declaration kind 9. The rule P vectors are
   declaration failures, not malformed files, but they sit with the reject
   vectors because the outcome is rejected.
@@ -1046,7 +1074,7 @@ new magic (A.5). Susz 1 readers do not read the internal versions 0, 1 and
 
 **R5. Tag 19.** Tag 19 is only the MAIN frontier entry. Proof blocks have no
 tag 19, because they have no marks. Tag 17 is retired (A.7). Block records
-are exactly tags 7-16.
+are tags 7-16, plus tag 20 with BYTEARRAY (Appendix E).
 
 **R6. Marks, `placed`, the literal constants.** Susz 1 removes all three
 from the format. Rule P (section 6) and unique declared names (section 5.2,
@@ -1088,8 +1116,16 @@ A.8) replace them.
     name is declared twice, which it can compute from MAIN.
   - (c) T's block uses a literal before `Nat`, `String` and the rest are
     declared. Which constants a literal stands for is kernel knowledge, so
-    it stays out of the format. For a Lean kernel they are `Nat`, `String`,
-    `String.ofList`, `List`, `Char` and `Char.ofNat`.
+    it stays out of the records. The earlier expansions use `Nat`,
+    `String`, `String.ofList`, `List`, `Char`, `Char.ofNat` and constructors.
+    A byte array literal has type `ByteArray`. Field 0 reduces to
+    `Array.mk` applied to `UInt8` and a list built with `List.cons` and
+    `List.nil`. Its elements apply `UInt8.ofNat` to Nat literals. Include
+    the types `Array`, `List` and the Nat dependencies as well. In Lean
+    4.38, field 0 of a String literal reduces to a byte array literal
+    containing the UTF-8 bytes. Such a kernel needs the byte array
+    dependencies even in a file with strings and no tag 20. The presence
+    of BYTEARRAY says nothing about which projections a kernel performs.
 - *A.9.* The checker computes from MAIN the index L of the declaration that
   places the last of its literal constants. L is infinite if one of them is
   missing. The checker checks declarations up to L in file order, then
@@ -1294,3 +1330,22 @@ the byte would be misparsed by a reader of Appendix C, and an unknown kind
 alone would make it reject a good file. NOREFL makes it decline. The rule
 is per file, like FLAGS: a Lean either writes the field or does not, and an
 export that mixes the two is refused (exit 1).
+
+## Appendix E. Byte array literals (2026-12-21)
+
+Lean 4.38 adds `Literal.byteArrayVal`. Susz 1 keeps the new leaf inline
+like `strVal` (sections 5.1 and 6). For instance, `"00ff00"` in ndjson
+packs to `14 03 00 ff 00` in hex. The tag is decimal 20. Digest tag
+`0x2e` leaves `0x2a` through `0x2c` to the kernel binders and `0x2d` to
+Kompot's little-endian Nat encoding. Strings and byte arrays with the
+same payload have distinct encodings in every view.
+
+The directory announces the feature with one 24-byte entry (R4).
+A reader predating this revision declines with “needs section 8”
+before it could reject the new tag. A packer knows whether it saw the
+literal, including in proofs, and writes the entry exactly then.
+Requiring a reader to prove that the marker was used would force it to
+look inside otherwise deferred proof blocks. The reader checks the
+permission at each use instead. An export without byte array literals
+retains its previous bytes, INDEX and digests, including when a kernel
+can produce a byte array by reducing a projection.

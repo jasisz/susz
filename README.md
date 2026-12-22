@@ -114,12 +114,15 @@ takes every declaration whose dotted name starts with the string `NS`
 (`--prefix ""` takes them all). Names are written as `verify` prints them. A
 declaration depends on the constants and projections in its type, its value
 or its proof block, on its mutual block (`all`), and an inductive block comes
-whole, with its constructors and recursors. Two dependencies come from the
-kernel, not the terms (spec A.9): a Nat literal brings `Nat`, a string
-literal `String`, `Char`, `List` and their constructors, and any quotient
-declaration brings all four. The output is the canonical file of the export
-that keeps only those records, so `slice --prefix ""` of a canonical file
-gives back its bytes, and slicing a slice by the same roots changes nothing.
+whole, with its constructors and recursors. The kernel also introduces
+dependencies (spec A.9). A Nat literal brings `Nat`. A byte array brings
+`ByteArray`, `Array.mk`, `UInt8.ofNat`, the list constructors and their
+types. A string brings `String`, `Char`, `List` and their constructors,
+plus the byte array dependencies for Lean 4.38's UTF-8 projection.
+Any quotient declaration brings all four. The output is the canonical file
+of the export that keeps only those records, so `slice --prefix ""` of a
+canonical file gives back its bytes. Slicing a slice by the same roots
+changes nothing.
 The roots keep their proofs and values, and so does every other declaration
 kept.
 
@@ -296,12 +299,20 @@ match susz::verify(&bytes) {
 To read a file into your own structures, use `susz::read::decode`. It goes
 over the file once. Each record is checked as it is read and then handed to
 your implementation of `susz::read::Visit`: names, levels and expressions in
-file order, and each declaration right after its proof block. Strings and
-name components are borrowed from the file. Names, levels and expressions
-come without an allocation of their own; only an inductive declaration
-builds a few vectors. There is no need to call `verify` first. If `decode`
-gets to the end without an error, `verify` accepts the file. If there is an
-error, `decode` reports the same one, at the same place.
+file order, and each declaration right after its proof block. Strings, byte
+arrays and name components are borrowed from the file. Names, levels and
+expressions come without an allocation of their own. An inductive declaration
+builds a few vectors. There is no need to call `verify` first.
+
+Lean 4.38 byte array literals arrive as `Expr::ByteArray(&[u8])`. A visitor
+must opt in with `supports_byte_arrays` after implementing them in MAIN
+and in proofs, including delayed proofs. By default `decode` declines a
+file with the BYTEARRAY section before handing over any records, even
+when the only literal is inside a proof. A binary built with Susz 0.7.1
+declines such a file when opening it. See [spec Appendix E](docs/spec.md#appendix-e-byte-array-literals-2026-12-21).
+
+For supported files and a visitor that opens every block and runs to
+completion, `decode` and `verify` agree on acceptance and error location.
 
 That last part takes a little care. The spec reports an error in MAIN before
 an error inside a proof block, but a single pass meets a block before the
@@ -316,6 +327,7 @@ struct Count(u64);
 
 impl<'a> Visit<'a> for Count {
     type Error = ();
+    fn supports_byte_arrays(&self) -> bool { true }
     fn expr(&mut self, _id: u32, _e: &Expr<'a>) -> Result<(), ()> {
         self.0 += 1;
         Ok(())
@@ -415,7 +427,9 @@ let stats = p.write_file("id_p.susz", &Options::default())?;
 The whole program is [examples/pack_records.rs](examples/pack_records.rs):
 `cargo run --example pack-records -- id_p.susz`. Nat literals go in as
 decimal (`nat_decimal`) or as little-endian bytes (`nat_le`), whichever the
-producer holds. [susz-olean](https://github.com/jasisz/susz-olean) packs
+producer holds. Pass byte array literals to `byte_array_lit` as raw bytes.
+In ndjson, `byteArrayVal` takes a string of lowercase hex pairs, including
+`""` for the empty array. [susz-olean](https://github.com/jasisz/susz-olean) packs
 `.olean` files this way.
 
 ### Kompot

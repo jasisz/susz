@@ -13,9 +13,9 @@
 //! 2. Closure, on those tables: a declaration needs its expressions, its
 //!    mutual (`all`) and inductive companions, and the declarations of the
 //!    constants and projections in them, and of those in its proof block. A
-//!    quotient needs all four quotient declarations, a Nat literal `Nat`, a
-//!    string literal `String`, `Char`, `List` and their constructors
-//!    (spec A.9). Then the tables are dropped.
+//!    quotient needs all four quotient declarations. Literals need the
+//!    constants their type and expansion use (spec A.9). Then the tables
+//!    are dropped.
 //! 3. Names and levels: MAIN again, marking the names and levels the needed
 //!    records use, then their prefixes and parts.
 //! 4. Output: MAIN again, the needed records (and the needed blocks, right
@@ -199,6 +199,9 @@ struct Mark<'c> {
 
 impl<'a> Visit<'a> for Mark<'_> {
     type Error = Infallible;
+    fn supports_byte_arrays(&self) -> bool {
+        true
+    }
     fn name(&mut self, _: u32, prefix: u32, _: Component<'a>) -> Result<(), Infallible> {
         self.name_pre.push(prefix);
         Ok(())
@@ -353,6 +356,7 @@ impl Emit<'_> {
             }
             Expr::Nat(b) => self.pk.nat_le(ie, b)?,
             Expr::Str(s) => self.pk.strv(ie, s.as_bytes())?,
+            Expr::ByteArray(b) => self.pk.byte_array(ie, b)?,
             Expr::Proj(n, i, x) => {
                 let (n, x) = (self.nid(*n), self.eref(x));
                 self.pk.proj(ie, n, *i, x)?
@@ -520,6 +524,9 @@ impl Emit<'_> {
 
 impl<'a> Visit<'a> for Emit<'_> {
     type Error = PackError;
+    fn supports_byte_arrays(&self) -> bool {
+        true
+    }
     fn name(&mut self, id: u32, prefix: u32, part: Component<'a>) -> Result<(), PackError> {
         if self.names.get(id) {
             let (i, p) = (self.nid(id), self.nid(prefix));
