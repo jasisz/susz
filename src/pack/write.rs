@@ -63,8 +63,8 @@ fn unique_names(cn: &crate::canon::Canon, canon: &[u32], dmeta: &[u32], stream: 
         for (j, &n) in dmeta[q + 2..q + 2 + cnt].iter().enumerate() {
             let c = canon[n as usize] as usize;
             if c == crate::canon::ANON as usize {
-                // a structural error of MAIN (spec 5.2)
-                return Err(inv!("declaration {di} declares the anonymous name"));
+                // Lean accepts such an export; MAIN cannot hold it (spec 5.2, 9.2)
+                return Err(cant!("declaration {di} declares the anonymous name"));
             }
             let (w, bit) = (c / 64, 1u64 << (c % 64));
             if seen[w] & bit != 0 {

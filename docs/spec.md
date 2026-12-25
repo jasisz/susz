@@ -720,8 +720,8 @@ A packer refuses an input in one of two classes. The `susz` tool exits with
 - **Not a valid export** (exit 1). The input breaks lean4export's own rules,
   or no well-formed file can hold it. Examples are malformed JSON, a line cut
   short, a missing or repeated key, a negative number, an id defined twice or
-  used before it is defined, a name declared twice (compared by value), a
-  declaration of the anonymous name, an empty input, an inductive type with
+  used before it is defined, a name declared twice (compared by value),
+  an empty input, an inductive type with
   some of the five flag keys but not all, inductive types with and without
   flags in one export (in one block or in different blocks), an inductive
   type without its flags in a 3.2.x export, inductive types with and
@@ -729,7 +729,9 @@ A packer refuses an input in one of two classes. The `susz` tool exits with
   blocks), and an inductive type without `isReflexive` and without flags.
 - **Cannot pack** (exit 2). The input may be a fine export, but this packer
   cannot write it. Examples are a header in another form, another
-  `format.version`, a record kind or key outside lean4export 3.1 and 3.2, a number
+  `format.version`, a record kind or key outside lean4export 3.1 and 3.2, a
+  declaration of the anonymous name (Lean accepts it, but MAIN cannot hold
+  it, section 5.2), a number
   that does not fit a u64 (a `Name.num` component, a bound variable index, a
   projection index), more than 2^32 − 1 names, levels, expressions or
   declarations, a packer's own limit, and I/O errors.

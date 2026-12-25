@@ -180,11 +180,11 @@ fn unpack_to_stdout() {
     }
 }
 
-// A declaration of the anonymous name cannot be written: exit 1.
+// Lean accepts a declaration of the anonymous name, Susz cannot hold it: exit 2.
 #[test]
 fn anonymous_declaration_is_refused() {
     let (c, out) = pack("anonymous", &GOOD.replace("\"name\":1,", "\"name\":0,"));
-    assert_eq!(c, 1);
+    assert_eq!(c, 2);
     no_leftovers(&out);
 }
 

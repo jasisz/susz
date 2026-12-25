@@ -15,7 +15,8 @@ contract.
    (section 9.2). Unique declared names is a MAIN rule, so no well-formed
    file can hold it, and Lean rejects such an environment too.
 3. **A declaration of the anonymous name.** This is now a structural error
-   of MAIN (section 5.2), and the packer refuses it with exit 1. Its INDEX key
+   of MAIN (section 5.2). Lean accepts such a declaration, so the packer
+   refuses it as something it cannot pack, with exit 2. Its INDEX key
    would be empty, and every key needs a non-empty suffix. Making it a MAIN
    rule keeps the outcome the same with and without INDEX.
 4. **Name equality.** Unique names, rule P and INDEX keys compare names by
